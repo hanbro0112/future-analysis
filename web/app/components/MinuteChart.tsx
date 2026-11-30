@@ -3,6 +3,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback, memo } from 'react'
 import { ComposedChart, Line, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceDot } from 'recharts'
 import type { MinuteChartPoint, AnalysisResult } from '../types/minuteData'
+import { computePriceAxis } from '../lib/priceAxis'
 
 interface MinuteChartProps {
   data: MinuteChartPoint[] // 當前市場類型的資料（保持向後兼容）
@@ -638,52 +639,10 @@ const MinuteChart = ({ data, dayData, nightData, title = '分鐘級走勢', mark
   }, [marketType]);
 
   // 計算價格資料
-  const prices = hasData ? normalizedData.flatMap(d => [d.avg_price, d.high, d.low]) : [20000, 22000];
-  
-  // 計算 Y 軸範圍和刻度（以基準價為中心，1% 為間隔）
-  let yAxisDomain: [number, number];
-  let yAxisTicks: number[];
-  
-  if (referencePrice && referencePrice > 0 && hasData) {
-    // 使用基準價計算 Y 軸
-    const onePercent = referencePrice * 0.01; // 基準價的 1%
-    const dataMin = Math.min(...prices);
-    const dataMax = Math.max(...prices);
-    
-    // 初始刻度範圍：±1%（刻度只顯示到 ±1%）
-    let rangeStepsAbove = 1;
-    let rangeStepsBelow = 1;
-    
-    // 檢查數據是否超出 ±1% 範圍，單向擴增到整數百分比
-    const rangeAbove = (dataMax - referencePrice) / onePercent;
-    const rangeBelow = (referencePrice - dataMin) / onePercent;
-    
-    // 如果數據超出 ±1%，單向擴增到達到的整數百分比
-    if (rangeAbove > 1) {
-      rangeStepsAbove = Math.ceil(rangeAbove);
-    }
-    if (rangeBelow > 1) {
-      rangeStepsBelow = Math.ceil(rangeBelow);
-    }
-    
-    // 生成 Y 軸刻度（基準價在中間，從 -rangeStepsBelow 到 +rangeStepsAbove）
-    yAxisTicks = [];
-    for (let i = -rangeStepsBelow; i <= rangeStepsAbove; i++) {
-      yAxisTicks.push(referencePrice + i * onePercent);
-    }
-    
-    // Y 軸實際顯示範圍：比刻度多 0.5%
-    yAxisDomain = [
-      referencePrice - (rangeStepsBelow + 0.5) * onePercent,
-      referencePrice + (rangeStepsAbove + 0.5) * onePercent
-    ];
-  } else {
-    // 無基準價時，使用原本的自動範圍
-    const minPrice = hasData ? Math.floor(Math.min(...prices) * 0.999) : 20000;
-    const maxPrice = hasData ? Math.ceil(Math.max(...prices) * 1.001) : 22000;
-    yAxisDomain = [minPrice, maxPrice];
-    yAxisTicks = [];
-  }
+  const prices = hasData ? normalizedData.flatMap(d => [d.avg_price, d.high, d.low]) : [];
+
+  // 計算 Y 軸範圍和刻度：有基準價時以基準價為中心（尚無分鐘資料也一樣）
+  const priceAxis = computePriceAxis(prices, referencePrice);
 
   // 計算成交量最大值
   const maxVolume = hasData ? Math.max(...normalizedData.map(d => d.volume)) : 1000;
@@ -766,9 +725,9 @@ const MinuteChart = ({ data, dayData, nightData, title = '分鐘級走勢', mark
           <YAxis 
             yAxisId="price"
             type="number"
-            domain={yAxisDomain}
-            ticks={yAxisTicks.length > 0 ? yAxisTicks : undefined}
-            tick={(props) => {
+            domain={priceAxis?.domain ?? [0, 1]}
+            ticks={priceAxis?.ticks}
+            tick={priceAxis !== null && ((props) => {
               const { x, y, payload } = props;
               const value = payload.value;
               // 基準以上顯示紅色，基準以下顯示綠色，基準本身顯示黑色
@@ -795,7 +754,7 @@ const MinuteChart = ({ data, dayData, nightData, title = '分鐘級走勢', mark
                   {value.toFixed(0)}
                 </text>
               );
-            }}
+            })}
             tickLine={false}
             axisLine={{ stroke: '#e5e7eb' }}
             width={60}
