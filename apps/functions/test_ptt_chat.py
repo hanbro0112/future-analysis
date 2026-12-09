@@ -62,13 +62,19 @@ ARTICLE_HTML = """
 
 
 class FakeResponse:
-    def __init__(self, text: str, status_code: int = 200):
+    def __init__(self, text: str = "", status_code: int = 200, json_data: object = None):
         self.text = text
         self.status_code = status_code
+        self._json_data = json_data
 
     def raise_for_status(self):
         if self.status_code >= 400:
             raise requests.HTTPError(f"status {self.status_code}")
+
+    def json(self):
+        if self._json_data is None:
+            raise ValueError("no json")
+        return self._json_data
 
 
 class FakeDocSnapshot:
@@ -563,3 +569,237 @@ def test_run_advances_cursor_when_all_visible_pushes_already_stored(monkeypatch)
     assert not any(c["collection"] == "pttPosts" for c in writer.write_calls)
     thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
     assert thread_write["data"]["last_fingerprint"] == PttChatCrawler.compute_fingerprint(stored[-1])
+
+
+# ---------------------------------------------------------------------------
+# 推文自動更新（poll）：不受文章頁 10 分鐘快取影響的增量更新
+# ---------------------------------------------------------------------------
+
+POLL_URL = "/poll/Stock/M.1785976206.A.458.html?cacheKey=2117-1&offset=100&offset-sig=sig100"
+NEXT_POLL_URL = "/poll/Stock/M.1785976206.A.458.html?cacheKey=2117-1&offset=200&offset-sig=sig200"
+ARTICLE_URL = "https://www.ptt.cc/bbs/Stock/M.1785976206.A.458.html"
+
+ARTICLE_WITH_POLL_HTML = ARTICLE_HTML.replace(
+    '<div id="main-content">',
+    '<div id="article-polling" data-pollurl="/poll/Stock/M.1785976206.A.458.html?cacheKey=2117-1'
+    '&amp;offset=100&amp;offset-sig=sig100" data-longpollurl="/v1/longpoll?id=abc" data-offset="100">'
+    "推文自動更新已關閉</div>\n<div id=\"main-content\">",
+)
+
+
+def _push_html(userid: str, content: str, time: str = "08/06 10:30") -> str:
+    """與 PTT poll 回傳的 contentHtml 相同結構"""
+    return (
+        f'<div class="push"><span class="hl push-tag">推 </span>'
+        f'<span class="f3 hl push-userid">{userid}     </span>'
+        f'<span class="f3 push-content">: {content}</span>'
+        f'<span class="push-ipdatetime"> {time}\n</span></div>'
+    )
+
+
+def _poll_response(contents: list[tuple[str, str]], next_poll_url: str = NEXT_POLL_URL) -> FakeResponse:
+    return FakeResponse(
+        json_data={
+            "contentHtml": "".join(_push_html(userid, content) for userid, content in contents),
+            "pollUrl": next_poll_url,
+            "success": True,
+        }
+    )
+
+
+def test_parse_poll_url_reads_data_pollurl_and_unescapes_html():
+    assert ptt_chat.parse_poll_url(ARTICLE_WITH_POLL_HTML) == POLL_URL
+
+
+def test_parse_poll_url_returns_none_without_polling_element():
+    assert ptt_chat.parse_poll_url(ARTICLE_HTML) is None
+
+
+def test_fetch_article_snapshot_returns_pushes_and_poll_url(crawler: PttChatCrawler, monkeypatch):
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(ARTICLE_WITH_POLL_HTML))
+
+    snapshot = crawler.fetch_article_snapshot(ARTICLE_URL)
+
+    assert snapshot is not None
+    assert len(snapshot["pushes"]) == 3
+    assert snapshot["poll_url"] == POLL_URL
+
+
+def test_poll_new_pushes_sends_offset_signature_as_size_and_parses_content(crawler: PttChatCrawler, monkeypatch):
+    requested: list[tuple[str, dict]] = []
+
+    def fake_get(url, *a, **k):
+        requested.append((url, k.get("params")))
+        return _poll_response([("abc", "大家好"), ("def", "早安")])
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    result = crawler.poll_new_pushes(POLL_URL)
+
+    assert requested == [("https://www.ptt.cc" + POLL_URL, {"size": "100", "size-sig": "sig100"})]
+    assert result is not None
+    assert result["poll_url"] == NEXT_POLL_URL
+    assert [(p["userid"], p["content"], p["time"]) for p in result["pushes"]] == [
+        ("abc", "大家好", "08/06 10:30"),
+        ("def", "早安", "08/06 10:30"),
+    ]
+
+
+def test_poll_new_pushes_returns_empty_pushes_when_nothing_new(crawler: PttChatCrawler, monkeypatch):
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: _poll_response([], next_poll_url=POLL_URL))
+
+    result = crawler.poll_new_pushes(POLL_URL)
+
+    assert result == {"pushes": [], "poll_url": POLL_URL}
+
+
+def test_poll_new_pushes_returns_none_when_cursor_invalid(crawler: PttChatCrawler, monkeypatch):
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(json_data={"success": False}))
+
+    assert crawler.poll_new_pushes(POLL_URL) is None
+
+
+def test_poll_new_pushes_returns_none_on_request_error_or_bad_json(crawler: PttChatCrawler, monkeypatch):
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(status_code=500))
+    assert crawler.poll_new_pushes(POLL_URL) is None
+
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(text="<html></html>"))
+    assert crawler.poll_new_pushes(POLL_URL) is None
+
+
+def test_poll_new_pushes_returns_none_without_signed_offset(crawler: PttChatCrawler):
+    assert crawler.poll_new_pushes("/poll/Stock/M.1.A.1.html?cacheKey=1") is None
+
+
+def _poll_thread_data(**overrides: object) -> dict:
+    return {
+        "date": "20260806",
+        "article_url": ARTICLE_URL,
+        "last_fingerprint": "fp",
+        "poll_url": POLL_URL,
+        "part": 1,
+        **overrides,
+    }
+
+
+def test_run_with_poll_url_uses_poll_only_and_advances_cursor(monkeypatch):
+    """有游標時只打 poll，不抓文章頁，並把游標推進到回傳的下一個 poll 網址"""
+    writer = FakeFirestoreWriter(FakeDocSnapshot(exists=True, data=_poll_thread_data()))
+    crawler = PttChatCrawler(writer)
+    requested_urls: list[str] = []
+
+    def fake_get(url, *a, **k):
+        requested_urls.append(url)
+        return _poll_response([("abc", "大家好"), ("def", "早安")])
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "新增 2 則推文"
+    assert requested_urls == ["https://www.ptt.cc" + POLL_URL]
+    posts_write = next(c for c in writer.write_calls if c["collection"] == "pttPosts")
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert [p["userid"] for p in posts_write["data"]["posts"].values] == ["abc", "def"]
+    assert thread_write["data"]["poll_url"] == NEXT_POLL_URL
+    assert thread_write["data"]["last_fingerprint"] == PttChatCrawler.compute_fingerprint(
+        {"push_tag": "推", "userid": "def", "content": "早安", "time": "08/06 10:30"}
+    )
+
+
+def test_run_with_poll_url_writes_nothing_when_no_new_pushes(monkeypatch):
+    writer = FakeFirestoreWriter(FakeDocSnapshot(exists=True, data=_poll_thread_data()))
+    crawler = PttChatCrawler(writer)
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: _poll_response([], next_poll_url=POLL_URL))
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "無新增推文"
+    assert writer.write_calls == []
+
+
+def test_run_ignores_poll_url_from_previous_day(monkeypatch):
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(exists=True, data=_poll_thread_data(date="20260805", article_url="https://old"))
+    )
+    crawler = PttChatCrawler(writer)
+    requested_urls: list[str] = []
+
+    def fake_get(url, *a, **k):
+        requested_urls.append(url)
+        return FakeResponse(BOARD_INDEX_HTML)
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert not any("/poll/" in url for url in requested_urls)
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert thread_write["data"]["poll_url"] is None
+
+
+def test_run_falls_back_to_article_page_when_poll_cursor_invalid(monkeypatch):
+    """poll 失效（例如文章被改寫）時退回抓文章頁，並用文章頁的 poll 網址重建游標"""
+    writer = FakeFirestoreWriter(FakeDocSnapshot(exists=True, data=_poll_thread_data(last_fingerprint=None)))
+    crawler = PttChatCrawler(writer)
+
+    def fake_get(url, *a, **k):
+        if url == "https://www.ptt.cc" + POLL_URL:
+            # 第一次（thread 游標）失效，第二次（文章頁重建後補抓）成功且沒有更多推文
+            if not getattr(fake_get, "failed_once", False):
+                fake_get.failed_once = True
+                return FakeResponse(json_data={"success": False})
+            return _poll_response([], next_poll_url=NEXT_POLL_URL)
+        return FakeResponse(ARTICLE_WITH_POLL_HTML)
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "新增 3 則推文"
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert thread_write["data"]["poll_url"] == NEXT_POLL_URL
+
+
+def test_run_rebuild_catches_up_stale_snapshot_with_immediate_poll(monkeypatch):
+    """第一次執行（沒有游標）時文章頁是快取的舊快照，要立刻 poll 補上快照之後的推文"""
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(exists=True, data={"date": "20260806", "article_url": ARTICLE_URL, "last_fingerprint": None})
+    )
+    crawler = PttChatCrawler(writer)
+
+    def fake_get(url, *a, **k):
+        if url == "https://www.ptt.cc" + POLL_URL:
+            return _poll_response([("newer", "最新推文")])
+        return FakeResponse(ARTICLE_WITH_POLL_HTML)
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "新增 4 則推文"
+    posts_write = next(c for c in writer.write_calls if c["collection"] == "pttPosts")
+    assert [p["userid"] for p in posts_write["data"]["posts"].values][-1] == "newer"
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert thread_write["data"]["poll_url"] == NEXT_POLL_URL
+
+
+def test_run_rebuild_drops_poll_url_when_catch_up_fails(monkeypatch):
+    """補抓失敗就不保留游標（快照位置可能落後已寫入的內容），下次重新抓文章頁"""
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(exists=True, data={"date": "20260806", "article_url": ARTICLE_URL, "last_fingerprint": None})
+    )
+    crawler = PttChatCrawler(writer)
+
+    def fake_get(url, *a, **k):
+        if "/poll/" in url:
+            return FakeResponse(status_code=500)
+        return FakeResponse(ARTICLE_WITH_POLL_HTML)
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "新增 3 則推文"
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert thread_write["data"]["poll_url"] is None

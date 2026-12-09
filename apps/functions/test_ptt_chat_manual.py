@@ -51,7 +51,7 @@ def main():
         print()
         print(f"✅ 執行結果: {message}")
         print(f"💾 已依規定寫入 Firestore:")
-        print(f"   - pttThreads/{session}       (date, article_url, last_fingerprint)")
+        print(f"   - pttThreads/{session}       (date, article_url, last_fingerprint, poll_url)")
         print(f"   - pttPosts/{posts_doc_id}    (posts[])")
 
     except Exception as e:

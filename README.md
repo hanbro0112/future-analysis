@@ -314,6 +314,7 @@ pttThreads (Collection - 只有 intraday / afterhours 兩份文件，隔天直�
         ├── date: "20260617" (String - 此文件內容所屬日期)
         ├── article_url: "https://www.ptt.cc/bbs/Stock/M.xxx.html" (String)
         ├── last_fingerprint: "..." | null (String - 最後一則已寫入推文的指紋)
+        ├── poll_url: "/poll/Stock/M.xxx.html?..." | null (String - 「推文自動更新」增量游標，每分鐘 poll 一次取得新推文)
         └── created_at / updated_at (Timestamp)
 
 pttPosts (Collection - 依日期保留歷史)

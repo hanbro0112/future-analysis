@@ -4,7 +4,7 @@
 
 每分鐘由 Cloud Scheduler 觸發 `crawl_ptt_chat`：
 1. 抓取 PTT Stock 板當天的「盤中閒聊」「盤後閒聊」文章推文
-2. 用推文指紋（fingerprint）當增量游標，只寫入新增的部分
+2. 用 PTT 網頁版「推文自動更新」的 poll 網址當增量游標（不受文章頁 10 分鐘快取影響），只寫入新增的部分
 3. 寫入 Firestore `pttThreads` / `pttPosts`
 
 前端在網頁右下角提供彈窗顯示，並記錄使用者捲動到的已讀位置。
@@ -36,7 +36,7 @@ web/app/
 
 ```
 pttThreads/{session}
-  { date: string, article_url: string, last_fingerprint: string | null, part: number, updated_at }
+  { date: string, article_url: string, last_fingerprint: string | null, poll_url: string | null, part: number, updated_at }
 
 pttPosts/{date}_{session}          # 第 1 片
 pttPosts/{date}_{session}_p{n}     # 第 n 片（n >= 2）
@@ -76,10 +76,24 @@ users/{uid}/setting/pttReadState
 2. 沒有（或 `date` 是前一天殘留的舊資料）就去板面 index (`bbs/Stock/index.html`) 找當天對應文章：
    從最新頁開始找，找不到就往前翻頁（較舊），最多翻到 4 頁（最新頁 + 3 頁），還是找不到就結束本次；
    找到後連同 `date` 一起覆蓋寫入 `pttThreads/{session}`，`last_fingerprint` 歸零
-3. 抓文章頁推文，用 `last_fingerprint` 找出新增的部分
-   （指紋在畫面上找不到代表被 PTT 隱藏吃掉了，視為全部新增並記警告 log；
-   這時會先比對所有分片已存在的推文，只寫入尚未存在的，避免開頭那段舊推文被重複寫進新分片尾端）
-4. 用 `ArrayUnion` 依序填入 `pttPosts` 分片（寫滿換下一片並標記 `is_full`），並更新 `pttThreads.last_fingerprint` 與 `part`
+3. 有 `pttThreads.poll_url` 就**只打一次 poll**（不抓文章頁、不經過 longpoll、不等待）：
+   回傳游標之後的新推文與下一個 `poll_url`，沒有新推文就直接結束，等下一分鐘再觸發
+4. 沒有 `poll_url` 或 poll 失效（`success: false`、請求失敗）時，改抓文章頁重建游標：
+   - 文章頁在 PTT 端快取最長 10 分鐘，只當作游標起點；頁面 `#article-polling` 的 `data-pollurl` 即快照結尾位置的 poll 網址
+   - 立刻 poll 一次補上快照之後的推文；補抓失敗就不保留 `poll_url`，下一分鐘重新抓文章頁
+   - 用 `last_fingerprint` 找出快照中新增的部分
+     （指紋在畫面上找不到代表游標失效，視為全部新增並記警告 log；
+     這時會先比對所有分片已存在的推文，只寫入尚未存在的，避免舊推文被重複寫進新分片尾端）
+5. 用 `ArrayUnion` 依序填入 `pttPosts` 分片（寫滿換下一片並標記 `is_full`），
+   寫入成功後才更新 `pttThreads` 的 `last_fingerprint`、`poll_url` 與 `part`
+
+### poll 機制說明
+
+網頁版按下「推文自動更新」後，瀏覽器是先 longpoll（`/v1/longpoll?id=..`，等有新推文才回應）拿到 `size`/`sig`，
+再打 `data-pollurl` 加上 `&size=..&size-sig=..`。PTT 伺服器只用 `size` 驗簽，不影響回傳內容，
+所以爬蟲直接把網址內已簽章的 `offset`/`offset-sig` 當成 `size`/`size-sig`，一次請求就取回該位置之後的所有推文，
+不必等 longpoll。回應格式：`{"contentHtml": "<div class=\"push\">...", "pollUrl": "...", "success": true}`。
+同一位置的 poll 結果 PTT 端會快取 1 分鐘，最壞情況延遲約 1 分鐘。這屬於 PTT 前端的實作細節，若日後失效會自動退回抓文章頁。
 
 ## 已知限制
 
