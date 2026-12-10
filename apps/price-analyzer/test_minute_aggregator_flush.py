@@ -83,3 +83,67 @@ def test_auto_flush_if_needed_finalizes_stale_bar(monkeypatch):
     assert len(bars) == 1
     assert len(completed) == 1
     assert bars[0].time == "1630"
+
+
+# ========== 收盤時間點 flush ==========
+
+CLOSE_FLUSH_DELAY = timedelta(seconds=5)
+
+
+def _flush_at(monkeypatch, tick_time: datetime, now: datetime) -> list:
+    """在 tick_time 送入一筆 tick，並以 now 為現在時間執行 auto flush，回傳完成的分鐘 bar"""
+    aggregator = MinuteAggregator()
+    aggregator.add_tick(make_tick(tick_time))
+    monkeypatch.setattr("price_analyzer.minute_aggregator.now_taipei", lambda: now)
+    return aggregator.auto_flush_if_needed(delay_minutes=1.5)
+
+
+def test_day_session_last_bar_is_flushed_five_seconds_after_close(monkeypatch):
+    """日盤最後一根 13:44 在 13:45:05 就完成，不用等 1.5 分鐘保險機制（13:45:30）"""
+    tick_time = datetime(2026, 7, 27, 13, 44, 30)
+    close_at = datetime(2026, 7, 27, 13, 45, 0)
+
+    assert _flush_at(monkeypatch, tick_time, close_at + CLOSE_FLUSH_DELAY) != []
+    assert _flush_at(monkeypatch, tick_time, close_at + CLOSE_FLUSH_DELAY - timedelta(seconds=1)) == []
+
+
+def test_day_session_flushed_bar_is_the_1344_bar(monkeypatch):
+    bars = _flush_at(monkeypatch, datetime(2026, 7, 27, 13, 44, 30), datetime(2026, 7, 27, 13, 45, 5))
+
+    assert [bar.time for bar in bars] == ["1344"]
+
+
+def test_night_session_last_bar_is_flushed_after_0500(monkeypatch):
+    """夜盤最後一根 04:59 在 05:00:05 完成，日期歸屬仍是前一天"""
+    tick_time = datetime(2026, 7, 28, 4, 59, 30)
+    close_at = datetime(2026, 7, 28, 5, 0, 0)
+
+    bars = _flush_at(monkeypatch, tick_time, close_at + CLOSE_FLUSH_DELAY)
+
+    assert [bar.time for bar in bars] == ["0459"]
+    assert bars[0].date == "2026-07-27"
+    assert _flush_at(monkeypatch, tick_time, close_at + CLOSE_FLUSH_DELAY - timedelta(seconds=1)) == []
+
+
+def test_night_session_evening_bar_is_not_flushed_by_close_time_before_next_morning(monkeypatch):
+    """夜盤 23:59 的收盤時間點是隔天 05:00，不能被當天的 05:00 誤判成已收盤"""
+    tick_time = datetime(2026, 7, 27, 23, 59, 30)
+
+    assert _flush_at(monkeypatch, tick_time, tick_time + timedelta(seconds=30)) == []
+
+
+def test_mid_session_bar_is_not_flushed_early(monkeypatch):
+    tick_time = datetime(2026, 7, 27, 10, 30, 30)
+
+    assert _flush_at(monkeypatch, tick_time, tick_time + timedelta(seconds=40)) == []
+
+
+def test_should_flush_is_true_after_close_even_within_delay_minutes(monkeypatch):
+    aggregator = MinuteAggregator()
+    aggregator.add_tick(make_tick(datetime(2026, 7, 27, 13, 44, 50)))
+
+    monkeypatch.setattr(
+        "price_analyzer.minute_aggregator.now_taipei", lambda: datetime(2026, 7, 27, 13, 45, 6)
+    )
+
+    assert aggregator.should_flush(delay_minutes=1.5) is True

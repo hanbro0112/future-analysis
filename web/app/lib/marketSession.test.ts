@@ -3,10 +3,9 @@ import {
   getDefaultMarketType,
   getNightSessionDateKey,
   getReferencePriceDates,
+  getSessionSyncKey,
   getTaipeiClock,
-  shouldSkipHistoryPolling,
   toCompactDateKey,
-  type PollingGateInput,
 } from './marketSession';
 
 /** 以台北時間建立 Date，測試結果不受執行環境時區影響 */
@@ -132,30 +131,26 @@ describe('getReferencePriceDates', () => {
   });
 });
 
-describe('shouldSkipHistoryPolling', () => {
-  const base: PollingGateInput = {
-    wsConnected: true,
-    isMarketTypeManuallySelected: false,
-    inTradingHours: false,
-    marketTypeSwitchPending: false,
-    referenceDatesChanged: false,
-  };
-
-  it('WebSocket 連線、非交易時段、無待處理事項時略過', () => {
-    expect(shouldSkipHistoryPolling(base)).toBe(true);
+describe('getSessionSyncKey', () => {
+  it('同一個盤面內不變', () => {
+    expect(getSessionSyncKey(taipei('2026-11-11T09:00:00'))).toBe(getSessionSyncKey(taipei('2026-11-11T13:30:00')));
+    expect(getSessionSyncKey(taipei('2026-11-11T15:00:00'))).toBe(getSessionSyncKey(taipei('2026-11-11T23:30:00')));
   });
 
-  it('盤別需要切換時不可略過（14:51 切換到尚未開盤的夜盤）', () => {
-    expect(shouldSkipHistoryPolling({ ...base, marketTypeSwitchPending: true })).toBe(false);
+  it('日盤換日（08:30）、切日盤（08:45）、14:51 切夜盤時都會改變', () => {
+    const before0830 = getSessionSyncKey(taipei('2026-11-11T08:29:00'));
+    const at0830 = getSessionSyncKey(taipei('2026-11-11T08:30:00'));
+    const at0845 = getSessionSyncKey(taipei('2026-11-11T08:45:00'));
+    const at1450 = getSessionSyncKey(taipei('2026-11-11T14:50:00'));
+    const at1451 = getSessionSyncKey(taipei('2026-11-11T14:51:00'));
+
+    expect(new Set([before0830, at0830, at0845]).size).toBe(3);
+    expect(at1450).toBe(at0845); // 14:50 仍是同一個日盤
+    expect(at1451).not.toBe(at1450);
   });
 
-  it('參考價日期已改變時不可略過', () => {
-    expect(shouldSkipHistoryPolling({ ...base, referenceDatesChanged: true })).toBe(false);
-  });
-
-  it('交易時段、斷線或手動選盤別時不可略過', () => {
-    expect(shouldSkipHistoryPolling({ ...base, inTradingHours: true })).toBe(false);
-    expect(shouldSkipHistoryPolling({ ...base, wsConnected: false })).toBe(false);
-    expect(shouldSkipHistoryPolling({ ...base, isMarketTypeManuallySelected: true })).toBe(false);
+  it('夜盤跨午夜到凌晨不變，隔天 08:30 才換', () => {
+    expect(getSessionSyncKey(taipei('2026-11-11T15:00:00'))).toBe(getSessionSyncKey(taipei('2026-11-12T04:59:00')));
+    expect(getSessionSyncKey(taipei('2026-11-12T04:59:00'))).not.toBe(getSessionSyncKey(taipei('2026-11-12T08:30:00')));
   });
 });

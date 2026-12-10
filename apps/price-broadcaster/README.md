@@ -1,43 +1,47 @@
 # Price Broadcaster - 報價廣播服務
 
-FastAPI WebSocket 即時報價伺服器，提供每秒一次的報價廣播。
+FastAPI WebSocket 伺服器，把 price-analyzer 每秒發布的即時 K 棒與分析轉發給前端。
 
-> 分鐘級報價統計（秒級明細前向填充、寫入 Firestore）已移至 [price-analyzer](../price-analyzer/README.md)，
-> 本服務只保留即時報價廣播職責。
+> 本服務**只轉發、不做任何統計**：分鐘 K 棒、多空分析全部由 [price-analyzer](../price-analyzer/README.md) 計算，
+> 因此 broadcaster 可以水平擴張。
 
 ## 功能
 
-1. **即時報價廣播**：透過 WebSocket 每秒發送最新報價
-2. **完整報價資訊**：包含成交價、加權指數、每秒總成交量
-3. **Pub/Sub 訂閱**：從 Pub/Sub（`price-broadcaster-subscription`）接收 tick 資料
-4. **價格聚合**：同一秒內多筆成交取最新價格
-5. **成交量累計**：自動累計每秒所有 tick 的成交量
-6. **WebSocket 連接管理**：自動清理斷開連接
+1. **轉發即時訊息**：訂閱 `price-realtime` topic，每則訊息原封不動廣播給所有 WebSocket 客戶端
+2. **丟棄過期訊息**：以訊息的 `ts` 判斷，比已收到的舊（亂序、重複投遞）就丟棄，只記錄計數
+3. **快取最後一則**：每個商品快取最新一則，新連線一建立就先收到，不必等下一秒
+4. **慢連線隔離**：每個連線有獨立的送出逾時，卡住的連線會被移除，不拖慢其他連線；送出佇列只保留每個商品最新一則
+5. **WebSocket 連接管理**：自動清理斷開連接
 
 ## 資料格式
 
 ### WebSocket 訊息
 ```json
 {
-  "type": "price",
-  "data": {
-    "MXFF6": {
-      "price": 23450.0,
-      "underlying_price": 23644.4,
-      "volume": 125
-    }
+  "type": "bar",
+  "ts": 1760000000000,
+  "code": "MXFF6",
+  "price": 23450.0,
+  "underlying_price": 23644.4,
+  "volume": 125,
+  "current": {
+    "date": "2026-07-03", "time": "0901", "market_type": "regular",
+    "open": 23448.0, "high": 23452.0, "low": 23446.0, "close": 23450.0,
+    "volume": 310, "buy_volume": 170, "sell_volume": 140,
+    "avg_price": 23449.6, "tick_count": 88, "bid_total_vol": 6318, "ask_total_vol": 6120
   },
-  "timestamp": "2026-07-03T09:00:01.123456"
+  "prev": null,
+  "analysis": null
 }
 ```
 
-欄位說明：
-- `price`: 最新成交價
-- `underlying_price`: 加權指數（現貨標的指數當前價格）
-- `volume`: 該秒總成交量（累計該秒內所有 tick 的成交量）
+- `current`：目前這一分鐘的 K 棒（每秒更新）
+- `prev`：上一分鐘的 K 棒（帶著遲到 tick 的修正），沒有時為 `null`
+- `analysis`：最新多空分析，沒有時為 `null`
+- `ts`：發布時間（epoch 毫秒），嚴格遞增
 
-> 秒級明細前向填充、跨分鐘/跨日處理、寫入 Firestore（`market/{商品代碼}/{YYYYMMDD}_tick/{HHMM}`）
-> 的完整說明請見 [price-analyzer README](../price-analyzer/README.md)。
+訊息內容完全由 price-analyzer 決定，欄位說明見 [price-analyzer README](../price-analyzer/README.md)。
+每則都是完整的最新狀態，前端漏掉任何一則都會在下一則補齊。
 
 ## 執行
 
@@ -68,7 +72,7 @@ PORT=8001 uv run --package price-broadcaster python -m price-broadcaster.main
 - 容器只 `expose: 8080`，對外只有 Caddy 的 443；Caddy 憑證為 Cloudflare Origin CA，不是 Let's Encrypt
 - 前端建置時以 `NEXT_PUBLIC_WS_URL=wss://ws.txfutures.com` 指向此端點（`/ws/price` 路徑由前端補上）
 - `/health` 經 Cloudflare 可用 `curl https://ws.txfutures.com/health` 驗證
-- 重啟期間 tick 會留在 Pub/Sub 重啟後補送，但已連線的 WebSocket 客戶端會被中斷，前端會自動重連
+- 重啟期間訊息會留在 Pub/Sub（subscription 保留 10 分鐘），重啟後過期的訊息會被丟棄；已連線的 WebSocket 客戶端會被中斷，前端會自動重連，並重新讀取 Firestore 補齊中斷期間的 K 棒
 
 ### Cloud Run（舊版，歷史參考）
 
@@ -84,27 +88,15 @@ PORT=8001 uv run --package price-broadcaster python -m price-broadcaster.main
 
 ### JavaScript
 ```javascript
-const ws = new WebSocket('ws://localhost:8001/ws/price');
-
-ws.onopen = () => {
-  console.log('WebSocket 已連接');
-};
+const ws = new WebSocket('ws://localhost:8001/ws/price?token=<Firebase ID Token>');
 
 ws.onmessage = (event) => {
-  const data = JSON.parse(event.data);
-  console.log('收到報價:', data);
-  // data.data 包含 {商品代碼: {price, underlying_price, volume}} 的對應
-  // 例如: data.data.MXFF6.price = 23450.0
-  // 例如: data.data.MXFF6.underlying_price = 23644.4
-  // 例如: data.data.MXFF6.volume = 125
-};
-
-ws.onerror = (error) => {
-  console.error('WebSocket 錯誤:', error);
-};
-
-ws.onclose = () => {
-  console.log('WebSocket 已斷開');
+  const message = JSON.parse(event.data);
+  if (message.type !== 'bar') return;
+  // message.current：目前這一分鐘的 K 棒（每秒更新）
+  // message.prev：上一分鐘的 K 棒（含遲到 tick 的修正）
+  // message.analysis：最新多空分析
+  console.log(message.code, message.price, message.current.close);
 };
 
 // 發送心跳包維持連接
@@ -128,13 +120,14 @@ uv run python test_ws_client.py
 ```python
 config = {
     'gcp_project_id': 'demo-project',
-    'pubsub_topic_id': 'price-updates',
-    'pubsub_subscription_id_broadcaster': 'price-broadcaster-subscription'
+    'pubsub_topic_id_realtime': 'price-realtime',
+    'pubsub_subscription_id_broadcaster': 'price-realtime-broadcaster-subscription'
 }
 ```
 
-> 這裡的 subscription 必須跟 price-analyzer 的分開（`pubsub_subscription_id_analyzer`），
-> 兩個服務訂閱同一個 topic，但共用同一個 subscription 會導致訊息被瓜分而非各自收到全部。
+> 目前只有一個 broadcaster instance，使用這個固定的 subscription（訊息保留 10 分鐘）。
+> **水平擴張時，每個 instance 必須有自己的 subscription**：同一個 subscription 會把訊息瓜分給多個 instance，
+> 每個 instance 只會收到一部分，前端每秒的訊息就會缺一截。
 
 ## 架構
 
@@ -146,6 +139,7 @@ price-broadcaster/
 ├── test_ws_client.py          # WebSocket 測試客戶端
 ├── test_auth.py               # Firebase ID Token 驗證測試
 ├── test_session_lifecycle.py  # 時段生命週期測試
+├── test_forwarding.py         # 轉發、丟棄過期訊息、慢連線隔離測試
 └── src/
     └── price_broadcaster/
         ├── __init__.py        # FastAPI 應用和 WebSocket 邏輯
@@ -157,21 +151,19 @@ price-broadcaster/
 | 檔案 | 功用 |
 | --- | --- |
 | `main.py` | 服務啟動入口，啟動 FastAPI/uvicorn |
-| `src/price_broadcaster/__init__.py` | FastAPI 應用主體：Pub/Sub 訂閱、每秒價格聚合與 WebSocket 廣播、`/health` 健康檢查 |
+| `src/price_broadcaster/__init__.py` | FastAPI 應用主體：Pub/Sub 訂閱、訊息轉發與 WebSocket 廣播、`/health` 健康檢查 |
 | `src/price_broadcaster/auth.py` | 驗證前端 WebSocket 連線帶上的 Firebase ID Token（`firebase_admin.auth`），拒絕未登入連線 |
-| `src/price_broadcaster/__init__.py` 中的 `supervise_sessions()` | 時段監控：待機時每分鐘、時段進行中每秒判斷是否在啟用窗口（開盤前 5 分鐘到收盤，排除週末與國定假日，由 [libs/trading-calendar](../libs/trading-calendar/README.md) 提供），窗口內啟動廣播與 Pub/Sub 訂閱，收盤時中斷所有連線並清空報價快取 |
+| `src/price_broadcaster/__init__.py` 中的 `supervise_sessions()` | 時段監控：待機時每分鐘、時段進行中每秒判斷是否在啟用窗口（開盤前 5 分鐘到收盤，排除週末與國定假日，由 [libs/trading-calendar](../libs/trading-calendar/README.md) 提供），窗口內啟動廣播與 Pub/Sub 訂閱，收盤時中斷所有連線並清空快取 |
 | `src/price_broadcaster/__init__.py` 中的 `is_session_open()` 檢查 | WebSocket 連線時以台北時間判斷是否為交易時段，非交易時段拒絕連線（關閉代碼 `4403`） |
-| `test_ws_client.py` | 本地測試用 WebSocket 客戶端，接收並印出報價訊息 |
+| `test_ws_client.py` | 本地測試用 WebSocket 客戶端，接收並印出訊息 |
 
 ## 特性
 
-- ✅ 每秒廣播最新報價給所有 WebSocket 客戶端
-- ✅ 提供成交價、加權指數、每秒總成交量資訊
-- ✅ 自動累計每秒所有 tick 的成交量
-- ✅ 同一秒內多筆成交取最新價格
-- ✅ WebSocket 連接管理（自動清理斷開連接）
+- ✅ 純轉發：不做統計，運算全部在 price-analyzer，方便水平擴張
+- ✅ 以 `ts` 丟棄亂序／過期訊息；快取每個商品最後一則，新連線立即收到
+- ✅ 慢連線隔離：每個連線獨立送出逾時，送出佇列只保留每個商品最新一則
 - ✅ 非交易時段拒絕 WebSocket 連線（關閉代碼 `4403`）
-- ✅ 收盤時主動以 `4403` 中斷所有已連線的客戶端，並清空最新報價，不會在收盤後繼續推送過期價格
+- ✅ 收盤時主動以 `4403` 中斷所有已連線的客戶端，並清空快取，不會在收盤後繼續推送過期資料
 - ✅ Pub/Sub 訂閱在時段進行中失敗（重試用盡或不可重試的錯誤）時，會中斷連線（`1012`）並於下一分鐘重新訂閱，不會靜默停擺
 - ✅ 每個時段使用全新的 Pub/Sub 訂閱連線
 - ✅ CORS 支援（允許所有來源）
@@ -180,9 +172,7 @@ price-broadcaster/
 
 ## 注意事項
 
-1. **報價資訊**：每筆報價包含成交價、加權指數、每秒總成交量
-2. **成交量計算**：每秒自動累計所有 tick 的 volume，下一秒重置
-3. **資料來源**：必須先啟動 `price-listener` 服務發送 tick 資料到 Pub/Sub
-4. **WebSocket 心跳**：客戶端應定期發送訊息以維持連接
-5. **交易時段限制**：非交易時段（日盤 8:45-13:45、夜盤 15:00-次日 5:00，週末與國定假日休市）連線會被拒絕，關閉代碼為 `4403`；已連線的客戶端也會在收盤時被以 `4403` 中斷
-6. **健康檢查**：`/health` 的 `session_running` 為 `false` 代表目前不在啟用窗口（待機中）或正在等待重啟訂閱
+1. **資料來源**：必須先啟動 `price-listener` 與 `price-analyzer`，broadcaster 才有訊息可轉發
+2. **WebSocket 心跳**：客戶端應定期發送訊息以維持連接
+3. **交易時段限制**：非交易時段（日盤 8:45-13:45、夜盤 15:00-次日 5:00，週末與國定假日休市）連線會被拒絕，關閉代碼為 `4403`；已連線的客戶端也會在收盤後 59 秒（晚於 analyzer 寫入最後一根 K 棒的收盤後 5 秒）被以 `4403` 中斷，前端收到後會補讀一次 Firestore
+4. **健康檢查**：`/health` 的 `session_running` 為 `false` 代表目前不在啟用窗口（待機中）或正在等待重啟訂閱

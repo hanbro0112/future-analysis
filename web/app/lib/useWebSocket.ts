@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { isInTradingHours } from './tradingHours';
+import { parseRealtimeBarMessage, type RealtimeBarMessage } from './realtimeBars';
 
 /**
  * 即時報價資料結構
@@ -21,17 +22,17 @@ export interface RealtimePrice {
 export interface UseWebSocketResult {
   /** 最新報價資料 (key: 商品代碼) */
   prices: Record<string, RealtimePrice>;
+  /** 最新一則即時 K 棒訊息（目前分鐘 + 上一分鐘 + 分析）(key: 商品代碼) */
+  bars: Record<string, RealtimeBarMessage>;
+  /**
+   * 需要重新讀取 Firestore 的次數：連線中斷後重新連上、或被後端以 4403 關閉（收盤中斷）時加一。
+   * 斷線期間 WebSocket 的 K 棒會漏掉，重新讀一次小時文件即可補齊；平常只靠 WebSocket 更新，不讀 Firestore。
+   */
+  resyncCount: number;
   /** 是否已連線 */
   isConnected: boolean;
   /** 連線錯誤訊息 */
   error: string | null;
-}
-
-/** 後端推送的單一商品報價 */
-interface PriceMessageEntry {
-  price: number;
-  underlying_price?: number;
-  volume?: number;
 }
 
 /** WebSocket 因驗證失敗（Token 過期或無效）而關閉時，後端回傳的 close code */
@@ -66,6 +67,8 @@ export function useWebSocket(
   reconnectInterval: number = 10000
 ): UseWebSocketResult {
   const [prices, setPrices] = useState<Record<string, RealtimePrice>>({});
+  const [bars, setBars] = useState<Record<string, RealtimeBarMessage>>({});
+  const [resyncCount, setResyncCount] = useState(0);
   const [isConnected, setIsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -86,6 +89,10 @@ export function useWebSocket(
     let consecutiveFailures = 0;
     // 上一次連線是否因驗證失敗而關閉；若是，下一次連線需強制換發新 Token
     let forceRefreshNextConnect = false;
+    // 每個商品已收到的最新訊息 ts，用來丟棄亂序的舊訊息
+    const lastTsByCode: Record<string, number> = {};
+    // 這個 effect 是否曾經連上過：之後再連上代表中間斷線過，需要補讀 Firestore
+    let hasEverOpened = false;
 
     function clearReconnectTimer(): void {
       if (reconnectTimer) {
@@ -113,52 +120,24 @@ export function useWebSocket(
 
     function handleMessage(data: unknown): void {
       try {
-        const message = JSON.parse(String(data));
+        // 預期格式見 realtimeBars.ts：{ type: "bar", ts, code, price, underlying_price, volume, current, prev, analysis }
+        const message = parseRealtimeBarMessage(JSON.parse(String(data)));
+        if (!message) return;
 
-        // 處理報價資料更新
-        // 預期格式: { type: "price", data: { "MXF": { "price": 23450, "underlying_price": 23440, "volume": 150 } }, timestamp: "..." }
-        if (message.type === 'price' && typeof message.data === 'object' && message.data !== null) {
-          const updatedPrices = Object.entries(message.data).reduce((acc, [code, priceData]) => {
-            if (typeof priceData === 'object' && priceData !== null) {
-              const entry = priceData as PriceMessageEntry;
-              acc[code] = {
-                code,
-                price: entry.price,
-                underlying_price: entry.underlying_price,
-                volume: entry.volume,
-              };
-            }
-            return acc;
-          }, {} as Record<string, RealtimePrice>);
+        // 後端以 ts 去除亂序，這裡再擋一次：比已收到的舊就丟棄（例如重連後收到快取的舊訊息）
+        if (message.ts <= (lastTsByCode[message.code] ?? 0)) return;
+        lastTsByCode[message.code] = message.ts;
 
-          // 只在價格真的改變時才更新狀態，避免不必要的重新渲染
-          setPrices((prev) => {
-            let hasChanges = false;
-
-            // 檢查是否有實際的變化
-            for (const [code, newPrice] of Object.entries(updatedPrices)) {
-              const oldPrice = prev[code];
-              if (!oldPrice ||
-                  oldPrice.price !== newPrice.price ||
-                  oldPrice.underlying_price !== newPrice.underlying_price ||
-                  oldPrice.volume !== newPrice.volume) {
-                hasChanges = true;
-                break;
-              }
-            }
-
-            // 如果沒有變化，返回舊的狀態物件，避免重新渲染
-            if (!hasChanges) {
-              return prev;
-            }
-
-            // 有變化時才創建新物件
-            return {
-              ...prev,
-              ...updatedPrices
-            };
-          });
-        }
+        setBars((prev) => ({ ...prev, [message.code]: message }));
+        setPrices((prev) => ({
+          ...prev,
+          [message.code]: {
+            code: message.code,
+            price: message.price,
+            underlying_price: message.underlying_price,
+            volume: message.volume,
+          },
+        }));
       } catch {
         // 靜默處理解析錯誤
       }
@@ -182,6 +161,10 @@ export function useWebSocket(
       socket.onopen = () => {
         if (ws !== socket) return;
         hasOpened = true;
+        if (hasEverOpened) {
+          setResyncCount((count) => count + 1);
+        }
+        hasEverOpened = true;
         consecutiveFailures = 0;
         setIsConnected(true);
         setError(null);
@@ -212,6 +195,8 @@ export function useWebSocket(
 
         // 收盤中斷（或被拒絕）：改為定期檢查，下個時段開始後自動恢復
         if (event.code === NOT_TRADING_HOURS_CLOSE_CODE) {
+          // 收盤最後一根 K 棒在連線關閉後才寫入 Firestore，通知頁面補讀
+          setResyncCount((count) => count + 1);
           scheduleReconnect(OFF_HOURS_CHECK_INTERVAL_MS);
           return;
         }
@@ -305,5 +290,5 @@ export function useWebSocket(
     };
   }, [getUrl, autoReconnect, reconnectInterval]);
 
-  return { prices, isConnected, error };
+  return { prices, bars, isConnected, error, resyncCount };
 }

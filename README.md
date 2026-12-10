@@ -192,16 +192,17 @@ flowchart LR
     end
 
     PS[(Pub/Sub\ntopic: price-updates)]
+    PR[(Pub/Sub\ntopic: price-realtime)]
     FS[(Firestore\nmarket/...)]
     WEB[web\nNext.js 前端]
 
     SJ -- tick --> L
     L -- publish --> PS
     PS -- subscribe: price-analyzer-subscription --> A
-    PS -- subscribe: price-broadcaster-subscription --> B
-    A -- 分鐘 OHLCV + 多空比 --> FS
-    B -- 每分鐘 60 筆秒級報價 --> FS
-    B -- WebSocket 每秒推播 --> WEB
+    A -- 每秒發布最新 K 棒與分析 --> PR
+    PR -- subscribe: price-realtime-broadcaster-subscription --> B
+    A -- 每分鐘 merge 寫入小時文件 --> FS
+    B -- WebSocket 每秒轉發 --> WEB
     FS -- 讀取/即時監聽 --> WEB
 ```
 
@@ -232,8 +233,8 @@ flowchart LR
 | **Cloud IAP** | GitHub Actions 透過 IAP Tunnel SSH 進 VM 部署，防火牆只對外開放 443（Caddy），22 僅允許 IAP 來源範圍 |
 | **Cloud Functions (2nd gen)** | 執行 `daily-report` / `chip-report` / `ptt-chat` 三個定時觸發的任務 |
 | **Cloud Scheduler** | 平日觸發 `daily-report`（08:00）與 `chip-report`（15:21），每分鐘觸發 `ptt-chat` |
-| **Pub/Sub** | `price-updates` topic，`price-analyzer` / `price-broadcaster` 各自以獨立 subscription 訂閱同一批逐筆報價 |
-| **Firestore** | 儲存分鐘級 OHLCV／多空分析（`market/{代碼}/{日期}/{HHmm}`）、秒級報價（`market/{代碼}/{日期}_tick/{HHmm}`）、每日 AI 報告（`daily_reports/{日期}`）、PTT 閒聊（`pttThreads` / `pttPosts`） |
+| **Pub/Sub** | `price-updates` topic（逐筆報價，`price-analyzer` 訂閱）、`price-realtime` topic（`price-analyzer` 每秒發布即時 K 棒與分析，`price-broadcaster` 訂閱後轉發給前端） |
+| **Firestore** | 儲存分鐘級 OHLCV／多空分析（`market/{代碼}/{日期}/{小時文件}`，每份文件一個小時、內含各分鐘 K 棒）、每日 AI 報告（`daily_reports/{日期}`）、PTT 閒聊（`pttThreads` / `pttPosts`） |
 | **Cloud Storage** | 存放籌碼快訊裁切後的圖表（`chip-reports/{日期}/`） |
 | **Artifact Registry** | 存放三個常駐服務的 Docker image（repository: `apps`），VM 部署時 `docker compose pull` |
 | **Secret Manager** | 存放 Shioaji API 金鑰/憑證、Cloudflare Origin CA 憑證/私鑰（`cf-origin-cert` / `cf-origin-key`）、Gemini API Key；VM 於部署時由 `deploy.sh` 讀取，Cloud Functions 以 `--set-secrets` 掛載 |
@@ -265,40 +266,35 @@ flowchart LR
 ```
 market (Collection)
   ┗ 📄 MXF (Document - 商品代碼，合約月份已去除，MXFF6 -> MXF)
-        ┣ 📂 20260617 (Subcollection - 交易日 YYYYMMDD，每分鐘分析)
-        ┃     ┗ 📄 0901 (Document ID: 時分 HHMM)
-        ┃           ├── code: "MXFF6" (String - 含合約月份的完整代碼)
-        ┃           ├── timestamp: 2026-06-17T09:01:00+08:00 (Timestamp - 分鐘開始時間)
-        ┃           ├── date: "2026-06-17" (String)
-        ┃           ├── time: "0901" (String)
-        ┃           ├── market_type: "regular" (String - regular 日盤 / after_hours 夜盤)
-        ┃           ├── open / high / low / close: 21850 (Number)
-        ┃           ├── volume: 1250 (Number - 分鐘總成交量)
-        ┃           ├── buy_volume: 700 (Number - 外盤成交量)
-        ┃           ├── sell_volume: 550 (Number - 內盤成交量)
-        ┃           ├── avg_price: 21853.2 (Number - 分鐘成交均價)
-        ┃           ├── tick_count: 312 (Number - 分鐘內 tick 筆數)
-        ┃           ├── bid_total_vol / ask_total_vol: 6318 (Number - 委買／委賣總量)
-        ┃           ├── analysis: (Map - 多空分析，該分鐘最後一筆 tick 的結果，可能不存在)
-        ┃           │     ├── signal: "偏多" (String - 強多 / 偏多 / 中性 / 偏空 / 強空)
-        ┃           │     ├── long_ratio / short_ratio: 58.2 (Number - 多空比例)
-        ┃           │     ├── confidence: 63.5 (Number - 信心水準 0-100)
-        ┃           │     ├── volume_explosion_level: "放量" (String - 正常 / 放量 / 爆量 / 嚴重爆量 / 極度爆量)
-        ┃           │     ├── sentiment_label: "偏貪婪" (String - 極度恐慌 ~ 極度貪婪)
-        ┃           │     ├── sentiment_score: 0.35 (Number - 市場情緒分數)
-        ┃           │     ├── volatility: 42 (Number - 波動率 0-100，Choppiness Index)
-        ┃           │     ├── basis: 205.6 (Number - 期現價差，期貨 - 現貨)
-        ┃           │     └── basis_pct: 0.94 (Number - 期現價差百分比)
-        ┃           ├── created_at (Timestamp - 伺服器時間)
-        ┃           └── updated_at (Timestamp - 伺服器時間)
-        ┗ 📂 20260617_tick (Subcollection - 秒級報價，與分鐘資料同一交易日)
-              ┗ 📄 0901 (Document ID: 時分 HHMM，固定 60 筆)
-                    ├── 00: { price: 21850, underlying_price: 21644.4, volume: 12 } (Map)
-                    ├── 01: { price: 21851, underlying_price: 21644.9, volume: 0 }
-                    ├── ...
-                    ├── 59: { ... }
-                    ├── created_at (Timestamp)
-                    └── updated_at (Timestamp)
+        ┗ 📂 20260617 (Subcollection - 交易日 YYYYMMDD；夜盤 00:00-05:00 的資料寫在所屬交易日)
+              ┣ 📄 D00 … D04 (日盤小時文件，D00 08:45-09:44、D01 09:45-10:44、D02 10:45-11:44、D03 11:45-12:44、D04 12:45-13:45)
+              ┣ 📄 N00 … N13 (夜盤小時文件，N00 15:00-15:59 … N08 23:00-23:59、N09 00:00-00:59 … N13 04:00-05:00)
+              ┃     文件 ID 用序號而非時間，因為夜盤跨午夜，用時間排序會錯亂；一個交易日最多 19 份文件
+              ┃     ├── session: "D" (String - D 日盤 / N 夜盤，前端以它只讀單一盤別)
+              ┃     ├── updated_at (Timestamp - 伺服器時間)
+              ┃     └── bars (Map - key 為分鐘 HHMM，每分鐘 merge 寫入一個 key，遲到 tick 補寫也只改那一根)
+              ┃           └── "0901": (Map - 一根分鐘 K 棒)
+              ┃                 ├── date: "2026-06-17" (String)
+              ┃                 ├── time: "0901" (String)
+              ┃                 ├── market_type: "regular" (String - regular 日盤 / after_hours 夜盤)
+              ┃                 ├── open / high / low / close: 21850 (Number)
+              ┃                 ├── volume: 1250 (Number - 分鐘總成交量)
+              ┃                 ├── buy_volume: 700 (Number - 外盤成交量)
+              ┃                 ├── sell_volume: 550 (Number - 內盤成交量)
+              ┃                 ├── avg_price: 21853.2 (Number - 分鐘成交均價)
+              ┃                 ├── tick_count: 312 (Number - 分鐘內 tick 筆數)
+              ┃                 ├── bid_total_vol / ask_total_vol: 6318 (Number - 委買／委賣總量)
+              ┃                 └── analysis: (Map - 多空分析，該分鐘最後一筆 tick 的結果，可能不存在)
+              ┃                       ├── signal: "偏多" (String - 強多 / 偏多 / 中性 / 偏空 / 強空)
+              ┃                       ├── long_ratio / short_ratio: 58.2 (Number - 多空比例)
+              ┃                       ├── confidence: 63.5 (Number - 信心水準 0-100)
+              ┃                       ├── volume_explosion_level: "放量" (String - 正常 / 放量 / 爆量 / 嚴重爆量 / 極度爆量)
+              ┃                       ├── sentiment_label: "偏貪婪" (String - 極度恐慌 ~ 極度貪婪)
+              ┃                       ├── sentiment_score: 0.35 (Number - 市場情緒分數)
+              ┃                       ├── volatility: 42 (Number - 波動率 0-100，Choppiness Index)
+              ┃                       ├── basis: 205.6 (Number - 期現價差，期貨 - 現貨)
+              ┃                       └── basis_pct: 0.94 (Number - 期現價差百分比)
+              ┗ 最後一根 K 棒：日盤 1344（結算日 13:30 收盤則為 1329，同在 D04）、夜盤 0459（N13）；收盤後 5 秒寫入
 
 daily_reports (Collection)
   ┗ 📄 20260617 (Document ID: 日期 YYYYMMDD)
@@ -343,7 +339,7 @@ users (Collection)
 
 | 集合 | 寫入者 | 讀取者 | 讀取規則（[firestore.rules](firestore.rules)） |
 | --- | --- | --- | --- |
-| `market/{代碼}/{日期}` 與 `{日期}_tick` | `price-analyzer` | `web` | 需登入，且日期落在最近 5 天內（含當天） |
+| `market/{代碼}/{日期}` | `price-analyzer` | `web` | 需登入，且日期落在最近 5 天內（含當天） |
 | `daily_reports/{日期}` | `daily-report` | `web` | 需登入，且日期落在最近 5 天內 |
 | `pttPosts/{日期}_{session}`（含分片 `_p{n}`） | `ptt-chat` | `web` | 需登入，且日期落在最近 5 天內 |
 | `pttThreads/{session}` | `ptt-chat` | 僅後端 | 前端不可讀 |

@@ -1,6 +1,10 @@
 """
 Price Broadcaster - 報價廣播服務
-透過 WebSocket 提供即時報價
+訂閱 price-analyzer 每秒發布的即時 K 線訊息（price-realtime），透過 WebSocket 轉發給前端。
+
+本服務不做任何統計：訊息是 analyzer 算好的完整最新狀態，這裡只負責
+（1）丟棄過期 / 亂序的訊息 （2）快取每個商品的最後一則給新連線 （3）扇出給所有連線。
+沒有跨訊息累計的狀態，所以多開 instance 時各自訂閱即可（見 README）。
 """
 import os
 import sys
@@ -8,15 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # 添加 apps 目錄到 Python 路徑
 
 import asyncio
-from datetime import datetime, timedelta
-from decimal import Decimal
+from datetime import timedelta
 from typing import Optional, Dict, Set
-from collections import defaultdict
-from zoneinfo import ZoneInfo
-
-# 台指期交易時段以台北時間為準；容器內部時鐘預設為 UTC，
-# 所有涉及交易時段判斷與 Firestore 文件路徑命名的時間都需以此時區為準。
-TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
 # WebSocket 關閉代碼：非交易時段拒絕連線 / 收盤時中斷連線（自訂應用層代碼，對應 HTTP 403）
 WS_CLOSE_CODE_NOT_TRADING_HOURS = 4403
@@ -34,7 +31,9 @@ from trading_calendar import ActiveWindow, is_session_open
 
 from .auth import verify_firebase_token, InvalidTokenError
 
-# 開盤前 5 分鐘就開始訂閱；廣播不需要寫入資料，所以收盤當下就結束（不留緩衝）
+# 開盤前 5 分鐘就開始訂閱；廣播不需要寫入資料，所以收盤當下就結束（不留緩衝）。
+# 收盤那一根（日盤 13:44、夜盤 04:59）在整個收盤後的那一分鐘內都還會透過 analyzer 訊息的 prev 送達，
+# 連線撐到收盤分鐘結束（13:45:59 / 05:00:59），所以不需要額外緩衝。
 ACTIVE_WINDOW = ActiveWindow(warmup=timedelta(minutes=5))
 
 # 待機時每分鐘判斷一次是否進入啟用窗口；時段進行中縮短間隔，才能在收盤後立刻中斷連線
@@ -44,16 +43,14 @@ RUNNING_CHECK_INTERVAL_SECONDS = 1.0
 # 等待 Pub/Sub 訂閱關閉的上限秒數
 SUBSCRIBER_STOP_TIMEOUT_SECONDS = 10.0
 
+# 單一連線送出一則訊息的時間上限；太慢的連線直接移除，避免拖慢其他連線
+SEND_TIMEOUT_SECONDS = 5.0
 
-class TickData:
-    """Tick 資料"""
-    def __init__(self, code: str, datetime: datetime, close: Decimal, 
-                 underlying_price: Optional[Decimal] = None, volume: int = 0):
-        self.code = code
-        self.datetime = datetime
-        self.close = close
-        self.underlying_price = underlying_price
-        self.volume = volume
+# 未確認訊息的保留秒數（Pub/Sub 最少 600）：即時資料過期就沒用，重啟後只需要最近 10 分鐘
+SUBSCRIPTION_RETENTION_SECONDS = 600
+
+# 丟棄訊息的 log 節流：第 1 筆與之後每 N 筆才印一行
+DROP_LOG_EVERY = 100
 
 
 class PriceBroadcaster:
@@ -74,13 +71,16 @@ class PriceBroadcaster:
         # WebSocket 連接管理
         self.active_connections: Set[WebSocket] = set()
         
-        # 最新報價快取（每秒更新）
-        # 格式: {code: {"price": float, "underlying_price": float, "volume": int}}
-        self.latest_prices: Dict[str, dict] = {}
+        # 每個商品 analyzer 發布的最後一則即時訊息（完整的最新狀態），新連線上來先送這個
+        self.latest_messages: Dict[str, dict] = {}
 
-        # 每秒總成交量累計（每秒重置）
-        # 格式: {code: volume}
-        self.second_volumes: Dict[str, int] = defaultdict(int)
+        # 每個商品最後處理的訊息時間（epoch 毫秒），用來丟棄過期 / 亂序的訊息
+        self._latest_ts: Dict[str, int] = {}
+
+        # 等待廣播的訊息：同一商品只保留最新一則（每則都是完整狀態，中間漏掉的不影響結果）
+        self._outbox: Dict[str, dict] = {}
+        self._outbox_ready = asyncio.Event()
+        self._dropped_count = 0
 
         # Pub/Sub 訂閱器（用於關閉時清理）
         self.subscriber: Optional[PubSubSubscriber] = None
@@ -111,7 +111,7 @@ class PriceBroadcaster:
                 "status": "healthy",
                 "session_running": self.session_running,
                 "connections": len(self.active_connections),
-                "latest_prices": self.latest_prices
+                "latest_ts": self._latest_ts,
             }
         
         @self.app.websocket("/ws/price")
@@ -139,13 +139,9 @@ class PriceBroadcaster:
         print(f"✅ WebSocket 連接建立，目前連接數: {len(self.active_connections)}")
         
         try:
-            # 發送當前最新報價
-            if self.latest_prices:
-                await websocket.send_json({
-                    "type": "price",
-                    "data": self.latest_prices,
-                    "timestamp": datetime.now(TAIPEI_TZ).isoformat()
-                })
+            # 先送各商品最後一則即時訊息，前端不必等下一秒就能顯示目前這一分鐘的狀態
+            for message in list(self.latest_messages.values()):
+                await websocket.send_json(message)
             
             # 保持連接
             while True:
@@ -162,71 +158,85 @@ class PriceBroadcaster:
             self.active_connections.discard(websocket)
             print(f"📊 連接已移除，目前連接數: {len(self.active_connections)}")
     
-    async def broadcast_prices(self):
-        """每秒廣播最新報價給所有 WebSocket 客戶端"""
+    async def broadcast_messages(self) -> None:
+        """有新訊息就扇出給所有連線；廣播期間又來的新訊息只保留每個商品最新的一則"""
         while True:
             try:
-                await asyncio.sleep(1)
+                await self._outbox_ready.wait()
+                self._outbox_ready.clear()
 
-                # 重置每秒成交量累計，下一秒重新累計（分鐘級報價統計已移至 price-analyzer）
-                if self.latest_prices:
-                    self.second_volumes.clear()
+                messages = list(self._outbox.values())
+                self._outbox.clear()
 
-                # 如果有連接才廣播
-                if not self.active_connections or not self.latest_prices:
-                    continue
-                
-                # 準備報價訊息
-                message = {
-                    "type": "price",
-                    "data": self.latest_prices,
-                    "timestamp": datetime.now(TAIPEI_TZ).isoformat()
-                }
-                
-                # 廣播給所有連接的客戶端
-                disconnected = set()
-                for connection in list(self.active_connections):
-                    try:
-                        await connection.send_json(message)
-                    except Exception as e:
-                        print(f"⚠️  發送失敗: {e}")
-                        disconnected.add(connection)
-                
-                # 移除斷開的連接
-                self.active_connections -= disconnected
-                
+                for message in messages:
+                    await self._send_to_all(message)
+
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                print(f"❌ 廣播錯誤: {e}")
+                print(f"❌ 廣播錯誤: {type(e).__name__}: {e}")
                 await asyncio.sleep(1)
-    
-    def process_tick(self, data: dict):
-        """處理接收到的 tick 資料"""
+
+    async def _send_to_all(self, message: dict) -> None:
+        """同時送給所有連線，送失敗或逾時的連線直接移除"""
+        connections = list(self.active_connections)
+        if not connections:
+            return
+
+        results = await asyncio.gather(*(self._send(connection, message) for connection in connections))
+        self.active_connections -= {c for c, ok in zip(connections, results) if not ok}
+
+    async def _send(self, connection: WebSocket, message: dict) -> bool:
+        """送一則訊息給單一連線；失敗或逾時回傳 False（不拋出，避免影響其他連線）"""
         try:
-            # 驗證必要欄位
-            if 'code' not in data or 'close' not in data:
-                return
-            
-            code = data['code']
-            close_price = float(data['close'])
-            underlying_price = float(data.get('underlying_price', 0))
-            volume = int(data.get('volume', 0))
-            
-            # 累計每秒的總成交量
-            self.second_volumes[code] += volume
-            
-            # 更新最新報價（同一秒內多筆取最新價格，但累計成交量）
-            self.latest_prices[code] = {
-                "price": close_price,
-                "underlying_price": underlying_price,
-                "volume": self.second_volumes[code]
-            }
-            
+            await asyncio.wait_for(connection.send_json(message), timeout=SEND_TIMEOUT_SECONDS)
+            return True
         except Exception as e:
-            print(f"⚠️  處理 tick 錯誤: {e}")
-    
+            print(f"⚠️  發送失敗: {type(e).__name__}: {e}")
+            return False
+
+    def handle_message(self, data: dict) -> None:
+        """
+        處理 analyzer 發布的即時訊息（必須在事件迴圈執行緒呼叫）。
+
+        Pub/Sub 不保證順序，所以只接受時間比該商品已處理過的更新的訊息；
+        通過的訊息存成最新快取並排入廣播。
+        """
+        try:
+            code = data.get("code")
+            ts = data.get("ts")
+            if data.get("type") != "bar" or not isinstance(code, str) or not isinstance(ts, int):
+                self._record_drop(f"格式不符的訊息: type={data.get('type')!r}")
+                return
+
+            if ts <= self._latest_ts.get(code, 0):
+                self._record_drop(f"過期或重複的訊息: {code} ts={ts}")
+                return
+
+            self._latest_ts[code] = ts
+            self.latest_messages[code] = data
+            self._outbox[code] = data
+            self._outbox_ready.set()
+
+        except Exception as e:
+            print(f"⚠️  處理即時訊息錯誤: {type(e).__name__}: {e}")
+
+    def _record_drop(self, reason: str) -> None:
+        """丟棄訊息的計數與節流記錄"""
+        self._dropped_count += 1
+        if self._dropped_count == 1 or self._dropped_count % DROP_LOG_EVERY == 0:
+            print(f"⚠️  丟棄{reason}（累計 {self._dropped_count} 筆）")
+
+    def clear_realtime_state(self) -> None:
+        """清空快取與待廣播訊息；收盤後的資料已過期，下個時段開始前不能被當成最新狀態送出"""
+        self.latest_messages.clear()
+        self._latest_ts.clear()
+        self._outbox.clear()
+        self._outbox_ready.clear()
+
     async def subscribe_pubsub(self):
-        """訂閱 Pub/Sub 訊息；訂閱失敗（重試用盡或不可重試的錯誤）會拋出例外，由時段監控收尾後重啟"""
-        topic_id = config['pubsub_topic_id']
+        """訂閱即時訊息；訂閱失敗（重試用盡或不可重試的錯誤）會拋出例外，由時段監控收尾後重啟"""
+        topic_id = config['pubsub_topic_id_realtime']
         subscription_id = config['pubsub_subscription_id_broadcaster']
         project_id = config['gcp_project_id']
 
@@ -236,16 +246,17 @@ class PriceBroadcaster:
         self.subscriber = PubSubSubscriber(
             project_id=project_id,
             subscription_id=subscription_id,
-            topic_id=topic_id
+            topic_id=topic_id,
+            message_retention_seconds=SUBSCRIPTION_RETENTION_SECONDS,
         )
 
-        # 在背景執行緒中訂閱（阻塞式）
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(
-            None,
-            self.subscriber.subscribe,
-            self.process_tick
-        )
+        # 訂閱在背景執行緒阻塞執行，訊息要交回事件迴圈才能安全地操作連線與快取
+        loop = asyncio.get_running_loop()
+
+        def on_message(data: dict) -> None:
+            loop.call_soon_threadsafe(self.handle_message, data)
+
+        await loop.run_in_executor(None, self.subscriber.subscribe, on_message)
 
     async def close_all_connections(self, code: int) -> None:
         """主動中斷所有 WebSocket 連線，避免客戶端停留在已經沒有新報價的連線上"""
@@ -262,11 +273,11 @@ class PriceBroadcaster:
             print(f"🔌 已中斷 {len(connections)} 個 WebSocket 連線 (code: {code})")
 
     async def start_background_tasks(self):
-        """開始一個交易時段：啟動每秒廣播與 Pub/Sub 訂閱（每個時段都建立全新的訂閱連線）"""
+        """開始一個交易時段：啟動廣播與 Pub/Sub 訂閱（每個時段都建立全新的訂閱連線）"""
         print("⏰ 啟動背景任務...")
 
         # 啟動廣播任務
-        self.broadcast_task = asyncio.create_task(self.broadcast_prices())
+        self.broadcast_task = asyncio.create_task(self.broadcast_messages())
         print("✅ 報價廣播任務已啟動")
 
         # 啟動 Pub/Sub 訂閱任務
@@ -288,7 +299,7 @@ class PriceBroadcaster:
             except Exception as e:
                 print(f"⚠️  關閉 Pub/Sub 訂閱時發生錯誤: {e}")
 
-        # 等訂閱執行緒返回，確認不會再有 tick 寫進報價快取（訂閱若已因錯誤結束，這裡會把錯誤記錄下來）
+        # 等訂閱執行緒返回，確認不會再有訊息寫進快取（訂閱若已因錯誤結束，這裡會把錯誤記錄下來）
         if self.pubsub_task and not self.pubsub_task.cancelled():
             try:
                 await asyncio.wait_for(self.pubsub_task, timeout=SUBSCRIBER_STOP_TIMEOUT_SECONDS)
@@ -311,9 +322,8 @@ class PriceBroadcaster:
         # 廣播任務停止後再中斷連線，避免廣播迴圈與清除連線集合同時進行
         await self.close_all_connections(close_code)
 
-        # 收盤後的報價已過期，清空以免下個時段開始前還被當成最新報價送出
-        self.latest_prices.clear()
-        self.second_volumes.clear()
+        # 收盤後的資料已過期，清空以免下個時段開始前還被當成最新狀態送出
+        self.clear_realtime_state()
 
         self.broadcast_task = None
         self.pubsub_task = None

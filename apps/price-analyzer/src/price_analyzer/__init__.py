@@ -1,6 +1,6 @@
 """
 Price Analyzer - 價格分析服務
-接收 Pub/Sub 訊息，計算每分鐘統計資訊並寫入 Firestore
+接收 Pub/Sub tick 訊息，計算每分鐘統計資訊寫入 Firestore，並每秒把即時 K 線與分析發布到 price-realtime
 """
 import os
 import signal
@@ -13,13 +13,16 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
+import time
 
 from config import config
 from pubsub import PubSubPublisher, PubSubSubscriber
 from firestore_writer import AsyncFirestoreWriter, FirestoreWriter
 from trading_calendar import ActiveWindow, ShouldContinue, run_session_loop
 from .strategy import LongShortAnalyzer, TickData
-from .minute_aggregator import MinuteAggregator, MinuteBar, SecondBar, now_taipei
+from .hourly_docs import build_hour_doc_update, hour_doc_id
+from .minute_aggregator import MinuteAggregator, MinuteBar, now_taipei
+from .realtime import RealtimePublisher
 
 # 開盤前 5 分鐘就緒；收盤後多留 3 分鐘，讓最後一批 tick 消化完、分鐘與秒級資料都 flush 寫入
 ACTIVE_WINDOW = ActiveWindow(warmup=timedelta(minutes=5), grace=timedelta(minutes=3))
@@ -35,93 +38,58 @@ def _extract_base_code(code: str) -> str:
     return code[:3] if len(code) >= 3 else code
 
 
+def _write_minute_bar(
+    minute_bar: MinuteBar,
+    firestore_writer: FirestoreWriter,
+    analysis: object | None,
+) -> str:
+    """
+    把一根分鐘 K 棒 merge 進所屬的小時文件：market/{code}/{YYYYMMDD}/{D00-D04 / N00-N13}。
+
+    只寫 `bars.{HHMM}` 這一個 key（見 hourly_docs），merge 不會動到同一份文件的其他分鐘；
+    set_created_at=False 避免每次 merge 都重設 created_at。
+
+    Returns:
+        寫入的文件路徑，供 log 使用
+    """
+    code = _extract_base_code(minute_bar.code)
+    collection_path = f"market/{code}/{minute_bar.date.replace('-', '')}"
+    doc_id = hour_doc_id(minute_bar.time, minute_bar.market_type)
+
+    firestore_writer.write_document(
+        collection=collection_path,
+        data=build_hour_doc_update(minute_bar, analysis),
+        document_id=doc_id,
+        merge=True,
+        set_created_at=False,
+    )
+    return f"{collection_path}/{doc_id}"
+
+
 def on_minute_complete(minute_bar: MinuteBar, firestore_writer: FirestoreWriter, analyzer: LongShortAnalyzer):
-    """當一分鐘的資料完成時，寫入 Firestore"""
+    """當一分鐘的資料完成時，寫入 Firestore 的小時文件（含多空分析）"""
     try:
-        code = _extract_base_code(minute_bar.code)
-        
-        # 建立 Firestore 路徑：market/{code}/{YYYYMMDD}/{HHMM}
-        collection_path = f"market/{code}/{minute_bar.date.replace('-', '')}"
-        doc_id = minute_bar.time
-        
-        # 準備儲存的資料
-        save_data = minute_bar.to_dict()
-        
-        # 加入多空分析結果（如果有）
         # 使用最後一個 tick 的分析結果作為該分鐘的分析
-        analysis_result = analyzer.get_latest_analysis()
-        if analysis_result:
-            save_data['analysis'] = {
-                'signal': analysis_result.signal,
-                'long_ratio': float(analysis_result.long_ratio),
-                'short_ratio': float(analysis_result.short_ratio),
-                'confidence': float(analysis_result.confidence),
-                'volume_explosion_level': analysis_result.volume_indicator.explosion_level,
-                'sentiment_label': analysis_result.sentiment_indicator.sentiment_label,
-                'sentiment_score': float(analysis_result.sentiment_indicator.sentiment_score),
-                'volatility': analysis_result.sentiment_indicator.volatility,
-                'basis': float(analysis_result.basis_analysis.basis),
-                'basis_pct': float(analysis_result.basis_analysis.basis_pct),
-            }
-        
-        # 寫入到 Firestore（使用指定的 document ID）
-        firestore_writer.write_document(
-            collection=collection_path,
-            data=save_data,
-            document_id=doc_id
-        )
-        
-        print(f"💾 已送出分鐘資料寫入: {code}/{minute_bar.date.replace('-', '')}/{doc_id} "
+        path = _write_minute_bar(minute_bar, firestore_writer, analyzer.get_latest_analysis())
+
+        print(f"💾 已送出分鐘資料寫入: {path}#{minute_bar.time} "
               f"(O:{minute_bar.open} H:{minute_bar.high} L:{minute_bar.low} C:{minute_bar.close} "
               f"V:{minute_bar.volume})\n")
-        
+
     except Exception as e:
-        import traceback
         print(f"❌ 儲存分鐘資料時發生錯誤: {type(e).__name__}: {e}")
-
-
-def on_second_data_complete(second_bar: SecondBar, firestore_writer: FirestoreWriter) -> None:
-    """
-    當一分鐘的秒級報價明細完成時寫入 Firestore（原 price-broadcaster 的每分鐘報價儲存邏輯）
-    """
-    try:
-        code = _extract_base_code(second_bar.code)
-
-        # 建立 Firestore 路徑：market/{code}/{YYYYMMDD}_tick/{HHMM}
-        collection_path = f"market/{code}/{second_bar.date}_tick"
-
-        firestore_writer.write_document(
-            collection=collection_path,
-            data=second_bar.prices,
-            document_id=second_bar.time
-        )
-
-        print(f"💾 已送出秒級報價寫入: {code}/{second_bar.date}_tick/{second_bar.time} "
-              f"(報價 {len(second_bar.prices)} 筆)")
-
-    except Exception as e:
-        print(f"❌ 儲存秒級報價時發生錯誤: {e}")
 
 
 def on_minute_update(minute_bar: MinuteBar, firestore_writer: FirestoreWriter) -> None:
     """
     已寫出的分鐘資料被遲到 tick 更新後補寫 Firestore。
 
-    用 merge 只更新 OHLC、成交量等 bar 欄位，不碰第一次寫入時的 analysis 欄位與 created_at。
+    不帶 analysis：merge 只更新 OHLC、成交量等 bar 欄位，不碰第一次寫入時的 analysis 欄位。
     """
     try:
-        code = _extract_base_code(minute_bar.code)
-        collection_path = f"market/{code}/{minute_bar.date.replace('-', '')}"
+        path = _write_minute_bar(minute_bar, firestore_writer, None)
 
-        firestore_writer.write_document(
-            collection=collection_path,
-            data=minute_bar.to_dict(),
-            document_id=minute_bar.time,
-            merge=True,
-            set_created_at=False,
-        )
-
-        print(f"💾 已送出分鐘資料補寫: {code}/{minute_bar.date.replace('-', '')}/{minute_bar.time} "
+        print(f"💾 已送出分鐘資料補寫: {path}#{minute_bar.time} "
               f"(O:{minute_bar.open} H:{minute_bar.high} L:{minute_bar.low} C:{minute_bar.close} "
               f"V:{minute_bar.volume})")
 
@@ -129,33 +97,22 @@ def on_minute_update(minute_bar: MinuteBar, firestore_writer: FirestoreWriter) -
         print(f"❌ 補寫分鐘資料時發生錯誤: {type(e).__name__}: {e}")
 
 
-def on_second_data_update(second_bar: SecondBar, firestore_writer: FirestoreWriter) -> None:
-    """已寫出的秒級報價明細被遲到 tick 更新後補寫 Firestore（merge，不重設 created_at）"""
-    try:
-        code = _extract_base_code(second_bar.code)
-        collection_path = f"market/{code}/{second_bar.date}_tick"
-
-        firestore_writer.write_document(
-            collection=collection_path,
-            data=second_bar.prices,
-            document_id=second_bar.time,
-            merge=True,
-            set_created_at=False,
-        )
-
-        print(f"💾 已送出秒級報價補寫: {code}/{second_bar.date}_tick/{second_bar.time} "
-              f"(報價 {len(second_bar.prices)} 筆)")
-
-    except Exception as e:
-        print(f"❌ 補寫秒級報價時發生錯誤: {type(e).__name__}: {e}")
+def _seconds_until_next_tick() -> float:
+    """距離下一個整秒的秒數；定時器對齊整秒，避免每輪「工作時間 + 1 秒」造成節奏逐漸偏移而漏掉某一秒"""
+    return max(0.05, 1.0 - (time.time() % 1.0))
 
 
-def schedule_auto_flush(aggregator: MinuteAggregator, timer_lock: threading.Lock, timer_ref: dict):
+def schedule_auto_flush(
+    aggregator: MinuteAggregator,
+    timer_lock: threading.Lock,
+    timer_ref: dict,
+    realtime_publisher: RealtimePublisher | None = None,
+) -> None:
     """
     每秒執行一次的背景定時器。
 
-    負責聚合器的定時維護：完成該結束的秒級明細、分鐘 OHLC 逾時保險 flush、
-    以及補寫被遲到 tick 更新過的 bar；統一成單一 timer 執行緒，
+    負責聚合器的定時維護（分鐘 OHLC 逾時 / 收盤 flush、補寫被遲到 tick 更新過的 bar），
+    以及把即時 K 線與分析發布到 price-realtime；統一成單一 timer 執行緒，
     避免多個背景執行緒同時存取聚合器的共用狀態。
     """
     try:
@@ -163,10 +120,20 @@ def schedule_auto_flush(aggregator: MinuteAggregator, timer_lock: threading.Lock
     except Exception as e:
         print(f"⚠️  自動 flush 時發生錯誤: {e}")
 
+    # 發布失敗不能影響上面的維護工作，所以獨立處理例外
+    if realtime_publisher is not None:
+        try:
+            realtime_publisher.publish_once()
+        except Exception as e:
+            print(f"⚠️  發布即時資料時發生錯誤: {type(e).__name__}: {e}")
+
     # 重新排程下一次檢查
     with timer_lock:
         if timer_ref.get('timer') is not None:  # 確認沒有被取消
-            timer = threading.Timer(1.0, lambda: schedule_auto_flush(aggregator, timer_lock, timer_ref))
+            timer = threading.Timer(
+                _seconds_until_next_tick(),
+                lambda: schedule_auto_flush(aggregator, timer_lock, timer_ref, realtime_publisher),
+            )
             timer.daemon = True
             timer.start()
             timer_ref['timer'] = timer
@@ -203,7 +170,7 @@ def handle_message(data: dict, analyzer: LongShortAnalyzer, aggregator: MinuteAg
         #           f"多:{analysis_result.long_ratio:.1f}% 空:{analysis_result.short_ratio:.1f}% | "
         #           f"買:{window_1m.buy_volume} 賣:{window_1m.sell_volume} ")
         
-        # 加入分鐘聚合器（同時以 tick 時間重建秒級明細；遲到的 tick 會更新對應的舊 bar）
+        # 加入分鐘聚合器（遲到的 tick 會更新對應的舊 bar）
         completed_bar = aggregator.add_tick(tick)
         # completed_bar 會在回調函數中自動處理
         
@@ -285,7 +252,7 @@ def stop_flush_timer(timer_lock: threading.Lock, timer_ref: dict) -> None:
 
 
 def flush_remaining(aggregator: MinuteAggregator) -> None:
-    """時段結束時完成所有未完成的分鐘與秒級資料"""
+    """時段結束時完成所有未完成的分鐘資料"""
     print("📦 正在完成剩餘的分鐘資料...")
     aggregator.flush_all()
 
@@ -319,22 +286,27 @@ def run_analyzer_session(should_continue: ShouldContinue) -> None:
         # 初始化分鐘聚合器（使用 lambda 綁定參數）
         aggregator = MinuteAggregator(
             on_minute_complete=lambda bar: on_minute_complete(bar, firestore_writer, analyzer),
-            on_second_data_complete=lambda second_bar: on_second_data_complete(second_bar, firestore_writer),
             on_minute_update=lambda bar: on_minute_update(bar, firestore_writer),
-            on_second_data_update=lambda second_bar: on_second_data_update(second_bar, firestore_writer),
         )
         cleanup.callback(flush_remaining, aggregator)
 
-        # 啟動自動 flush 定時器（每秒執行，同時負責秒級取樣與分鐘 OHLC 逾時保險 flush）
+        # 即時 K 線每秒發布到 price-realtime（非同步發布，不會卡住定時器）
+        realtime_topic_id = config['pubsub_topic_id_realtime']
+        realtime_pubsub = PubSubPublisher(project_id=config['gcp_project_id'], async_mode=True)
+        cleanup.callback(realtime_pubsub.close)
+        realtime_pubsub.ensure_topic_exists(realtime_topic_id)
+        realtime_publisher = RealtimePublisher(realtime_pubsub, realtime_topic_id, aggregator, analyzer)
+
+        # 啟動定時器（每秒執行：分鐘 OHLC 逾時 / 收盤 flush、補寫 dirty bar、發布即時資料）
         cleanup.callback(stop_flush_timer, timer_lock, flush_timer_ref)
         with timer_lock:
             flush_timer_ref['timer'] = threading.Timer(
-                1.0,
-                lambda: schedule_auto_flush(aggregator, timer_lock, flush_timer_ref)
+                _seconds_until_next_tick(),
+                lambda: schedule_auto_flush(aggregator, timer_lock, flush_timer_ref, realtime_publisher)
             )
             flush_timer_ref['timer'].daemon = True
             flush_timer_ref['timer'].start()
-            print("⏰ 自動 flush 定時器已啟動（每秒取樣並檢查一次）\n")
+            print("⏰ 定時器已啟動（每秒維護聚合器並發布即時資料）\n")
 
         # 取得 Pub/Sub 配置
         topic_id = config['pubsub_topic_id']
@@ -369,8 +341,8 @@ def run_analyzer_session(should_continue: ShouldContinue) -> None:
 
         # 開始訂閱（阻塞式運行）
         print("🚀 Price Analyzer 已啟動（分鐘級聚合模式）\n")
-        print("📊 資料結構：market/{商品代碼}/{YYYYMMDD}/{HHMM}\n")
-        print("📊 秒級明細：market/{商品代碼}/{YYYYMMDD}_tick/{HHMM}\n")
+        print("📊 資料結構：market/{商品代碼}/{YYYYMMDD}/{D00-D04 | N00-N13}（每份一小時的分鐘 K 棒）\n")
+        print(f"📡 即時推送：{realtime_topic_id}（每秒）\n")
 
         # 訂閱訊息（使用 lambda 綁定參數）
         subscriber.subscribe(

@@ -99,33 +99,10 @@ export const getReferencePriceDates = (now: Date = new Date()): ReferencePriceDa
   night: toCompactDateKey(getNightSessionDateKey(now)),
 });
 
-export interface PollingGateInput {
-  /** WebSocket 是否連線中 */
-  wsConnected: boolean;
-  /** 使用者是否手動選擇過盤別 */
-  isMarketTypeManuallySelected: boolean;
-  /** 目前是否在交易時段 */
-  inTradingHours: boolean;
-  /** 畫面上的盤別是否與預設盤別不同（需要切換） */
-  marketTypeSwitchPending: boolean;
-  /** 參考價日期是否已改變（需要重新取得） */
-  referenceDatesChanged: boolean;
-}
-
 /**
- * 歷史資料輪詢是否可以略過：
- * WebSocket 連線正常、沒手動選盤別且不在交易時段時有即時資料可用，不必輪詢；
- * 但盤別需要切換或參考價日期已改變時（例如 14:50 切到尚未開盤的夜盤）仍必須執行一次。
+ * 盤別與資料日期的同步鍵：預設盤別、日盤日期、夜盤日期任一改變，就代表要重新讀取 Firestore 並切換盤面
+ * （例如 08:30 日盤換日、08:45 夜盤切日盤、14:51 日盤切當天夜盤）。
+ * 平常資料由 WebSocket 即時更新，只靠這把鍵判斷何時需要換一批資料。
  */
-export const shouldSkipHistoryPolling = ({
-  wsConnected,
-  isMarketTypeManuallySelected,
-  inTradingHours,
-  marketTypeSwitchPending,
-  referenceDatesChanged,
-}: PollingGateInput): boolean =>
-  wsConnected &&
-  !isMarketTypeManuallySelected &&
-  !inTradingHours &&
-  !marketTypeSwitchPending &&
-  !referenceDatesChanged;
+export const getSessionSyncKey = (now: Date = new Date()): string =>
+  `${getDefaultMarketType(now)}|${getDaySessionDateKey(now)}|${getNightSessionDateKey(now)}`;

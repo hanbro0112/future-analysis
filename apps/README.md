@@ -120,6 +120,8 @@ PUBSUB_EMULATOR_HOST=localhost:8085
 ```bash
 GCP_PROJECT_ID=demo-project
 PUBSUB_SUBSCRIPTION_ID_ANALYZER=price-analyzer-subscription
+# 每秒發布即時 K 棒與分析的 topic（price-broadcaster 訂閱）
+PUBSUB_TOPIC_ID_REALTIME=price-realtime
 
 # Emulator 配置（開發環境）
 PUBSUB_EMULATOR_HOST=localhost:8085
@@ -130,16 +132,16 @@ FIRESTORE_EMULATOR_HOST=localhost:8080
 
 ```bash
 GCP_PROJECT_ID=demo-project
-PUBSUB_SUBSCRIPTION_ID_BROADCASTER=price-broadcaster-subscription
+PUBSUB_TOPIC_ID_REALTIME=price-realtime
+PUBSUB_SUBSCRIPTION_ID_BROADCASTER=price-realtime-broadcaster-subscription
 
 # Emulator 配置（開發環境）
 PUBSUB_EMULATOR_HOST=localhost:8085
 FIRESTORE_EMULATOR_HOST=localhost:8080
 ```
 
-> Price Analyzer 與 Price Broadcaster 訂閱同一個 Pub/Sub topic，但必須使用不同的 subscription id
-> （`PUBSUB_SUBSCRIPTION_ID_ANALYZER` / `PUBSUB_SUBSCRIPTION_ID_BROADCASTER`），
-> 否則本機同時啟動兩個服務時會互相競爭消費、各自漏收一半的 tick。
+> 資料流：`price-listener` → `price-updates` → `price-analyzer`（統計與分析）→ `price-realtime` → `price-broadcaster`（只轉發給前端）。
+> Broadcaster 目前單一 instance，使用固定的 subscription；日後水平擴張時每個 instance 需要各自的 subscription（同一個 subscription 會把訊息瓜分給多個 instance，每個前端連線只會收到一部分）。
 
 ## 開發
 

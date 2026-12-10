@@ -22,8 +22,14 @@ config = {
     # GCP 配置
     "gcp_project_id": os.getenv("GCP_PROJECT_ID", "demo-project"),
     "pubsub_topic_id": os.getenv("PUBSUB_TOPIC_ID", "price-updates"),
+    # tick 資料：price-listener 發布，price-analyzer 訂閱
+    "pubsub_topic_id": os.getenv("PUBSUB_TOPIC_ID", "price-updates"),
     "pubsub_subscription_id_analyzer": os.getenv("PUBSUB_SUBSCRIPTION_ID_ANALYZER", "price-analyzer-subscription"),
-    "pubsub_subscription_id_broadcaster": os.getenv("PUBSUB_SUBSCRIPTION_ID_BROADCASTER", "price-broadcaster-subscription"),
+    # 即時 K 線與分析：price-analyzer 每秒發布，price-broadcaster 訂閱後轉發給前端
+    "pubsub_topic_id_realtime": os.getenv("PUBSUB_TOPIC_ID_REALTIME", "price-realtime"),
+    "pubsub_subscription_id_broadcaster": os.getenv(
+        "PUBSUB_SUBSCRIPTION_ID_BROADCASTER", "price-realtime-broadcaster-subscription"
+    ),
 }
 
 __all__ = ["config"]

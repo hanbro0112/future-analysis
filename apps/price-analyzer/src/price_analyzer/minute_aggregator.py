@@ -1,21 +1,28 @@
 """
 分鐘級資料聚合器
-收集每分鐘的 tick 資料並計算 OHLC 和統計資訊，同時以 tick 自己的時間戳
-重建每分鐘 60 筆的秒級報價明細。
+收集每分鐘的 tick 資料並計算 OHLC 和統計資訊。
 
 遲到（亂序）的 tick：
-- 分鐘 OHLC 與秒級明細的 finalize 時機維持不變（給前端的資料固定在同樣的時間點寫出）。
+- 分鐘 OHLC 的 finalize 時機維持不變（給前端的資料固定在同樣的時間點寫出）。
 - finalize 之後的 bar 會保留在記憶體（整個時段），遲到的 tick 直接更新對應的舊 bar 並標記為 dirty。
 - dirty 的 bar 每隔一段時間（預設 1 分鐘）補寫一次，但只補寫「已經過了保留時間（預設 5 分鐘）」的，
   避免頻繁重寫還在變動的分鐘；收盤時（flush_all）一次補寫全部。
+
+即時推送：
+- snapshot() 提供每個商品「目前這一分鐘」與「上一分鐘」的最新狀態（未 finalize 也包含在內），
+  由定時器每秒取用並發布，不依賴 finalize 時機。
+
+收盤 flush：
+- 最後一根（日盤 13:44、夜盤 04:59）之後不會再有 tick，無法靠「下一分鐘第一筆 tick」觸發 finalize；
+  逾時保險機制也要等 1.5 分鐘，所以收盤時間點（日盤 13:45:00、夜盤 05:00:00）過後數秒直接完成。
 """
-from dataclasses import dataclass, field
+import threading
+from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Optional, Dict, Callable, List
+from typing import Callable, Deque, Dict, List, Optional
 from zoneinfo import ZoneInfo
-
-from trading_calendar import is_session_open
 
 from .strategy import TickData
 
@@ -29,6 +36,13 @@ DIRTY_HOLD_MINUTES = 5
 
 # 遲到 tick 的 log 節流：第 1 筆與之後每 N 筆才印一行
 LATE_TICK_LOG_EVERY = 100
+
+# 收盤時間點過後多久，強制完成尚未 finalize 的最後一根（留給收盤集合競價的 tick 到達）
+SESSION_CLOSE_FLUSH_DELAY_SECONDS = 5.0
+
+# 日盤 13:45:00、夜盤（次日）05:00:00 收盤
+DAY_SESSION_CLOSE_HOUR, DAY_SESSION_CLOSE_MINUTE = 13, 45
+NIGHT_SESSION_CLOSE_HOUR = 5
 
 
 def now_taipei() -> datetime:
@@ -75,7 +89,7 @@ class MinuteBar:
     ask_total_vol: int = 0
 
     def to_dict(self) -> dict:
-        """轉換為字典格式供 Firestore 儲存"""
+        """轉換為字典格式"""
         return {
             'code': self.code,
             'timestamp': self.timestamp,
@@ -97,18 +111,18 @@ class MinuteBar:
 
 
 @dataclass
-class SecondBar:
-    """單一商品、單一分鐘的秒級報價明細（原 price-broadcaster 每分鐘報價統計，前向填充後 60 筆）"""
+class RealtimeSnapshot:
+    """單一商品的即時狀態：目前這一分鐘與上一分鐘的最新 K 棒（含尚未 finalize 的）"""
     code: str
-    date: str  # YYYYMMDD
-    time: str  # HHMM
-    prices: Dict[str, dict]  # key: "00"~"59"，value: {price, underlying_price?, volume?}
+    current: MinuteBar
+    prev: Optional[MinuteBar]
+    underlying_price: float  # 最新一筆 tick 的現貨價格
 
 
 @dataclass
 class _MinuteState:
     """
-    單一商品、單一分鐘的聚合狀態（分鐘 OHLC 與秒級原始資料）。
+    單一商品、單一分鐘的聚合狀態。
 
     finalize（寫出）之後仍保留在聚合器中，讓遲到的 tick 可以更新它。
     """
@@ -134,19 +148,12 @@ class _MinuteState:
     bid_total_vol: int = 0
     ask_total_vol: int = 0
 
-    # 秒級原始資料（只含真的有 tick 的秒）：second -> {price, underlying_price, volume}
-    seconds: Dict[int, dict] = field(default_factory=dict)
-    second_ts: Dict[int, datetime] = field(default_factory=dict)  # 每一秒目前價格對應的 tick 時間
-
-    # 秒級明細第一次寫出時，上一分鐘最後價格（第 0 秒缺失時前向填充用），之後補寫沿用同一個值
-    carry_price: Optional[float] = None
+    # 與 close 同一筆 tick 的現貨價格
+    underlying_price: Decimal = Decimal('0')
 
     # 寫出狀態
     minute_finalized: bool = False
-    seconds_finalized: bool = False
-    seconds_skipped: bool = False  # 非交易時段，不寫出秒級明細
     minute_dirty: bool = False  # finalize 後又被遲到 tick 更新，尚未補寫
-    seconds_dirty: bool = False
 
 
 class MinuteAggregator:
@@ -155,9 +162,7 @@ class MinuteAggregator:
     def __init__(
         self,
         on_minute_complete: Optional[Callable[[MinuteBar], None]] = None,
-        on_second_data_complete: Optional[Callable[[SecondBar], None]] = None,
         on_minute_update: Optional[Callable[[MinuteBar], None]] = None,
-        on_second_data_update: Optional[Callable[[SecondBar], None]] = None,
         dirty_flush_interval_seconds: float = DIRTY_FLUSH_INTERVAL_SECONDS,
         dirty_hold_minutes: float = DIRTY_HOLD_MINUTES,
     ):
@@ -166,18 +171,17 @@ class MinuteAggregator:
 
         Args:
             on_minute_complete: 分鐘 OHLC 第一次完成時的回調函數
-            on_second_data_complete: 秒級報價明細第一次完成時的回調函數（原 price-broadcaster 職責）
             on_minute_update: 已寫出的分鐘資料被遲到 tick 更新後，補寫時的回調函數
-            on_second_data_update: 已寫出的秒級明細被遲到 tick 更新後，補寫時的回調函數
             dirty_flush_interval_seconds: 定期補寫 dirty bar 的間隔
             dirty_hold_minutes: 分鐘結束後要等多久才會被定期補寫
         """
         self.on_minute_complete = on_minute_complete
-        self.on_second_data_complete = on_second_data_complete
         self.on_minute_update = on_minute_update
-        self.on_second_data_update = on_second_data_update
         self.dirty_flush_interval = timedelta(seconds=dirty_flush_interval_seconds)
         self.dirty_hold = timedelta(minutes=dirty_hold_minutes)
+
+        # tick 由多條 Pub/Sub 回調執行緒送進來，定時器執行緒又會讀寫同一份狀態，所以整個聚合器共用一把鎖
+        self._lock = threading.RLock()
 
         # 本時段所有分鐘狀態（含已寫出的），key: (code, minute_timestamp)；時段結束隨聚合器一起釋放
         self.minute_states: Dict[tuple, _MinuteState] = {}
@@ -185,18 +189,14 @@ class MinuteAggregator:
         # 分鐘 OHLC 尚未 finalize 的狀態（即「當前正在聚合」的分鐘）
         self.current_bars: Dict[tuple, _MinuteState] = {}
 
-        # 秒級明細尚未 finalize 的狀態
-        self._open_seconds: Dict[tuple, _MinuteState] = {}
+        # 每個商品最近建立的兩個分鐘（舊 -> 新），即時推送用
+        self._recent_minutes: Dict[str, Deque[datetime]] = {}
 
         # finalize 後被遲到 tick 更新、等待補寫的 key
         self._dirty_keys: set[tuple[str, datetime]] = set()
 
         # 記錄最後處理的時間（目前看過最晚的 tick 所在分鐘）
         self.last_minute: Optional[datetime] = None
-
-        # 每個商品最後一個已寫出的秒級明細的最後價格，供下一分鐘第 0 秒缺失時前向填充
-        self.last_minute_prices: Dict[str, float] = {}
-        self._last_price_minute: Dict[str, datetime] = {}
 
         # 上次補寫 dirty bar 的時間（wall clock）
         self.last_dirty_flush_at: Optional[datetime] = None
@@ -209,7 +209,7 @@ class MinuteAggregator:
 
     def add_tick(self, tick: TickData) -> Optional[MinuteBar]:
         """
-        添加一筆 tick 資料（分鐘 OHLC 與秒級明細一併更新）
+        添加一筆 tick 資料
 
         Args:
             tick: Tick 資料
@@ -217,13 +217,17 @@ class MinuteAggregator:
         Returns:
             如果完成了上一分鐘的資料，返回 MinuteBar，否則返回 None
         """
+        with self._lock:
+            return self._add_tick_locked(tick)
+
+    def _add_tick_locked(self, tick: TickData) -> Optional[MinuteBar]:
         # 取得分鐘時間戳（對齊到分鐘）
         minute_timestamp = tick.datetime.replace(second=0, microsecond=0)
         key = (tick.code, minute_timestamp)
 
         completed_bar = None
         if self.last_minute is None or minute_timestamp > self.last_minute:
-            # 進入更晚的分鐘：完成所有更早的分鐘（finalize 時機與過去相同）
+            # 進入更晚的分鐘：完成所有更早的分鐘
             if self.last_minute is not None:
                 completed_bar = self._finalize_minutes_before(minute_timestamp)
             self.last_minute = minute_timestamp
@@ -232,16 +236,15 @@ class MinuteAggregator:
         if state is None:
             if minute_timestamp < self.last_minute:
                 # 遲到的 tick 但記憶體中沒有對應的 bar（例如服務重啟）：
-                # 此時建立新 bar 會讓只有一筆 tick 的資料覆蓋已完整的文件，所以丟棄
+                # 此時建立新 bar 會讓只有一筆 tick 的資料覆蓋已完整的資料，所以丟棄
                 self.late_discarded_count += 1
                 self._log_late(self.late_discarded_count, f"找不到 {tick.code} {minute_timestamp.strftime('%H:%M')} 的資料，丟棄遲到 tick")
                 return completed_bar
 
-            candidate = self._create_state(tick, minute_timestamp)
-            state = self.minute_states.setdefault(key, candidate)  # 多執行緒同時建立時只保留一份
-            if state is candidate:
-                self.current_bars[key] = state
-                self._open_seconds[key] = state
+            state = self._create_state(tick, minute_timestamp)
+            self.minute_states[key] = state
+            self.current_bars[key] = state
+            self._recent_minutes.setdefault(tick.code, deque(maxlen=2)).append(minute_timestamp)
 
         self._apply_tick(state, tick)
         return completed_bar
@@ -261,6 +264,7 @@ class MinuteAggregator:
             close=tick.close,
             open_ts=tick.datetime,
             close_ts=tick.datetime,
+            underlying_price=tick.underlying_price,
         )
 
     def _apply_tick(self, state: _MinuteState, tick: TickData) -> None:
@@ -268,7 +272,7 @@ class MinuteAggregator:
         把 tick 套用到分鐘狀態。
 
         最高 / 最低 / 成交量 / 內外盤與到達順序無關；open 取時間最早的 tick，
-        close（與委買賣量）取時間最晚的 tick，因此亂序到達也能得到正確結果。
+        close（與委買賣量、現貨價格）取時間最晚的 tick，因此亂序到達也能得到正確結果。
         """
         state.high = max(state.high, tick.close)
         state.low = min(state.low, tick.close)
@@ -284,6 +288,7 @@ class MinuteAggregator:
             state.close_ts = tick.datetime
             state.bid_total_vol = tick.bid_side_total_vol
             state.ask_total_vol = tick.ask_side_total_vol
+            state.underlying_price = tick.underlying_price
 
         # 內外盤統計
         if tick.tick_type == 1:  # 外盤 (買進)
@@ -291,32 +296,9 @@ class MinuteAggregator:
         elif tick.tick_type == 2:  # 內盤 (賣出)
             state.sell_volume += tick.volume
 
-        # 秒級原始資料：同一秒內價格取時間最晚的一筆，成交量累加
-        second = tick.datetime.second
-        entry = state.seconds.get(second)
-        if entry is None:
-            state.seconds[second] = {
-                "price": float(tick.close),
-                "underlying_price": float(tick.underlying_price),
-                "volume": tick.volume,
-            }
-            state.second_ts[second] = tick.datetime
-        else:
-            entry["volume"] += tick.volume
-            if tick.datetime >= state.second_ts[second]:
-                entry["price"] = float(tick.close)
-                entry["underlying_price"] = float(tick.underlying_price)
-                state.second_ts[second] = tick.datetime
-
         # 已寫出的 bar 被更新：標記為 dirty（放在最後，確保補寫時一定能看到完整的更新）
-        late = False
         if state.minute_finalized:
             state.minute_dirty = True
-            late = True
-        if state.seconds_finalized and not state.seconds_skipped:
-            state.seconds_dirty = True
-            late = True
-        if late:
             self._dirty_keys.add((state.code, state.timestamp))
             self.late_updated_count += 1
             self._log_late(self.late_updated_count, f"遲到 tick 更新已寫出的 {state.code} {state.time}，待補寫")
@@ -370,79 +352,30 @@ class MinuteAggregator:
             ask_total_vol=state.ask_total_vol,
         )
 
-    # ========== 秒級明細 ==========
+    # ========== 即時推送 ==========
 
-    def finalize_seconds_if_needed(self) -> None:
+    def snapshot(self) -> List[RealtimeSnapshot]:
         """
-        每秒呼叫一次：wall clock 進入新的一分鐘時，完成所有更早分鐘的秒級明細。
+        每個商品目前這一分鐘與上一分鐘的最新 K 棒（含尚未 finalize 的）。
 
-        用 wall clock 判斷（與過去相同），因此 finalize 時機固定；
-        處理落後而在 finalize 之後才到達的 tick，會以 tick 時間補進對應的舊明細並等待補寫。
+        「目前」是指最近一個有 tick 的分鐘，因此收盤後仍會持續回傳最後一根，不依賴 finalize 時機；
+        上一分鐘則帶著遲到 tick 的修正，直到下一分鐘開始有資料為止。
         """
-        current_minute = now_taipei().replace(second=0, microsecond=0)
-        due = [
-            state for state in list(self._open_seconds.values())
-            if state.timestamp < current_minute
-        ]
-        for state in sorted(due, key=lambda s: s.timestamp):
-            self._emit_seconds(state)
+        with self._lock:
+            snapshots: List[RealtimeSnapshot] = []
+            for code, recent in self._recent_minutes.items():
+                current_state = self.minute_states.get((code, recent[-1]))
+                if current_state is None:
+                    continue
 
-    def _emit_seconds(self, state: _MinuteState) -> None:
-        """完成單一商品在指定分鐘的秒級明細並觸發回調（非交易時段不寫出）"""
-        key = (state.code, state.timestamp)
-        self._open_seconds.pop(key, None)
-        state.seconds_finalized = True
-
-        if not self._is_in_trading_hours(state.timestamp):
-            state.seconds_skipped = True
-            return
-
-        state.carry_price = self.last_minute_prices.get(state.code)
-        second_bar, last_price = self._build_second_bar(state)
-
-        # 只讓時間較新的分鐘更新「上一分鐘最後價格」，避免補寫舊分鐘時倒退
-        if last_price is not None and state.timestamp >= self._last_price_minute.get(state.code, state.timestamp):
-            self.last_minute_prices[state.code] = last_price
-            self._last_price_minute[state.code] = state.timestamp
-
-        if second_bar is not None and self.on_second_data_complete:
-            self.on_second_data_complete(second_bar)
-
-    def _build_second_bar(self, state: _MinuteState) -> tuple[Optional[SecondBar], Optional[float]]:
-        """
-        由原始秒級資料建立前向填充後的秒級明細。
-
-        缺秒只補 price（不含 underlying_price、volume）；若該分鐘第 0 秒缺失，
-        使用上一分鐘最後價格（carry_price）填充。
-
-        Returns:
-            (SecondBar 或 None, 該分鐘最後價格或 None)
-        """
-        filtered_prices = {second: info for second, info in list(state.seconds.items()) if 0 <= second <= 59}
-
-        save_data: Dict[str, dict] = {}
-        last_price = None
-        if 0 not in filtered_prices and state.carry_price is not None:
-            last_price = state.carry_price
-
-        for second in range(60):
-            if second in filtered_prices:
-                price_info = dict(filtered_prices[second])  # 複製，避免寫入時被後續遲到 tick 修改
-                last_price = price_info["price"]
-                save_data[str(second).zfill(2)] = price_info
-            elif last_price is not None:
-                save_data[str(second).zfill(2)] = {"price": last_price}
-
-        if not save_data:
-            return None, last_price
-
-        second_bar = SecondBar(
-            code=state.code,
-            date=state.date.replace('-', ''),
-            time=state.time,
-            prices=save_data,
-        )
-        return second_bar, last_price
+                prev_state = self.minute_states.get((code, recent[0])) if len(recent) > 1 else None
+                snapshots.append(RealtimeSnapshot(
+                    code=code,
+                    current=self._build_minute_bar(current_state),
+                    prev=self._build_minute_bar(prev_state) if prev_state is not None else None,
+                    underlying_price=float(current_state.underlying_price),
+                ))
+            return snapshots
 
     # ========== 補寫 dirty bar ==========
 
@@ -457,6 +390,10 @@ class MinuteAggregator:
         Returns:
             本次補寫的 bar 數量
         """
+        with self._lock:
+            return self._flush_dirty_locked(force)
+
+    def _flush_dirty_locked(self, force: bool) -> int:
         now = now_taipei()
         if not force:
             if self.last_dirty_flush_at is not None and now - self.last_dirty_flush_at < self.dirty_flush_interval:
@@ -475,19 +412,12 @@ class MinuteAggregator:
 
             # 先清除標記再建立快照：補寫期間若又有遲到 tick，會重新標記並在下一輪補寫
             self._dirty_keys.discard(key)
-            minute_dirty, seconds_dirty = state.minute_dirty, state.seconds_dirty
+            minute_dirty = state.minute_dirty
             state.minute_dirty = False
-            state.seconds_dirty = False
 
             if minute_dirty and self.on_minute_update:
                 self.on_minute_update(self._build_minute_bar(state))
                 written += 1
-
-            if seconds_dirty and self.on_second_data_update:
-                second_bar, _ = self._build_second_bar(state)
-                if second_bar is not None:
-                    self.on_second_data_update(second_bar)
-                    written += 1
 
         return written
 
@@ -495,80 +425,95 @@ class MinuteAggregator:
 
     def run_maintenance(self, delay_minutes: float = 1.5) -> None:
         """
-        每秒由背景定時器呼叫：完成該結束的秒級明細、逾時保險 flush 分鐘 OHLC、補寫 dirty bar。
+        每秒由背景定時器呼叫：逾時保險 / 收盤 flush 分鐘 OHLC、補寫 dirty bar。
         """
-        self.finalize_seconds_if_needed()
-        self.auto_flush_if_needed(delay_minutes=delay_minutes)
-        self.flush_dirty_if_needed()
+        with self._lock:
+            self.auto_flush_if_needed(delay_minutes=delay_minutes)
+            self.flush_dirty_if_needed()
 
     def should_flush(self, delay_minutes: float = 1.5) -> bool:
         """
-        檢查是否應該執行 flush（當前時間超過最後一個 tick 的時間一定分鐘數）
+        檢查是否有分鐘 bar 應該被 flush：
+
+        - 逾時保險：該分鐘開始已超過 delay_minutes 分鐘（下一分鐘沒有 tick 時才會走到這裡）
+        - 收盤：已過所屬時段的收盤時間點加上 SESSION_CLOSE_FLUSH_DELAY_SECONDS
 
         Args:
-            delay_minutes: 延遲分鐘數，預設 1.5 分鐘
+            delay_minutes: 逾時保險的延遲分鐘數，預設 1.5 分鐘
 
         Returns:
             是否需要 flush
         """
-        if self.last_minute is None or not self.current_bars:
-            return False
+        with self._lock:
+            if not self.current_bars:
+                return False
 
-        now = now_taipei()
-        time_diff = (now - self.last_minute).total_seconds() / 60.0
-        return time_diff >= delay_minutes
+            now = now_taipei()
+            return any(self._is_flush_due(state, now, delay_minutes) for state in self.current_bars.values())
 
     def auto_flush_if_needed(self, delay_minutes: float = 1.5) -> List[MinuteBar]:
         """
         如果需要則自動 flush 所有應完成的分鐘資料
 
         Args:
-            delay_minutes: 延遲分鐘數，預設 1.5 分鐘
+            delay_minutes: 逾時保險的延遲分鐘數，預設 1.5 分鐘
 
         Returns:
             完成的 MinuteBar 列表
         """
-        if not self.should_flush(delay_minutes):
-            return []
+        with self._lock:
+            now = now_taipei()
+            completed_bars = []
 
-        now = now_taipei()
-        completed_bars = []
-
-        for key in list(self.current_bars.keys()):
-            state = self.current_bars.get(key)
-            if state is None:
-                continue
-            # 只 flush 明確已經過去的分鐘
-            if (now - state.timestamp).total_seconds() >= delay_minutes * 60:
+            for key in list(self.current_bars.keys()):
+                state = self.current_bars.get(key)
+                if state is None or not self._is_flush_due(state, now, delay_minutes):
+                    continue
                 print(f"⏰ 自動完成分鐘 {state.timestamp.strftime('%H:%M')} "
                       f"(共 {state.tick_count} 筆 Tick, 成交量: {state.volume})")
                 completed_bars.append(self._emit_minute(state))
 
-        return completed_bars
+            return completed_bars
 
     def flush_all(self) -> List[MinuteBar]:
         """
         強制完成所有正在聚合的分鐘資料，並補寫所有被遲到 tick 更新過的 bar（用於收盤 / 程式結束時）
 
-        同時會一併完成尚未寫出的秒級明細，避免關閉服務時遺失最後一分鐘的資料。
-
         Returns:
             本次新完成的 MinuteBar 列表（補寫的 bar 不在其中）
         """
-        completed_bars = []
-        for key in list(self.current_bars.keys()):
-            state = self.current_bars.get(key)
-            if state is not None:
-                completed_bars.append(self._emit_minute(state))
+        with self._lock:
+            completed_bars = []
+            for key in list(self.current_bars.keys()):
+                state = self.current_bars.get(key)
+                if state is not None:
+                    completed_bars.append(self._emit_minute(state))
 
-        for state in sorted(list(self._open_seconds.values()), key=lambda s: s.timestamp):
-            self._emit_seconds(state)
+            self.flush_dirty_if_needed(force=True)
 
-        self.flush_dirty_if_needed(force=True)
-
-        return completed_bars
+            return completed_bars
 
     # ========== 輔助 ==========
+
+    def _is_flush_due(self, state: _MinuteState, now: datetime, delay_minutes: float) -> bool:
+        """分鐘 bar 是否該被 flush：逾時保險，或已過所屬時段的收盤時間點"""
+        if (now - state.timestamp).total_seconds() >= delay_minutes * 60:
+            return True
+
+        close_at = self._session_close_at(state)
+        return now >= close_at + timedelta(seconds=SESSION_CLOSE_FLUSH_DELAY_SECONDS)
+
+    def _session_close_at(self, state: _MinuteState) -> datetime:
+        """該分鐘所屬時段的收盤時間點（日盤 13:45:00、夜盤次日 05:00:00）"""
+        timestamp = state.timestamp
+        if state.market_type == 'regular':
+            return timestamp.replace(
+                hour=DAY_SESSION_CLOSE_HOUR, minute=DAY_SESSION_CLOSE_MINUTE, second=0, microsecond=0
+            )
+
+        close = timestamp.replace(hour=NIGHT_SESSION_CLOSE_HOUR, minute=0, second=0, microsecond=0)
+        # 夜盤 15:00-23:59 的分鐘，收盤在隔天凌晨
+        return close if timestamp.hour < 6 else close + timedelta(days=1)
 
     def _bar_date(self, minute_timestamp: datetime, market_type: str) -> datetime:
         """夜盤跨日時（00:00-05:59）文件日期使用前一天"""
@@ -614,7 +559,3 @@ class MinuteAggregator:
         else:
             # 盤前或休市時段，預設為 regular
             return 'regular'
-
-    def _is_in_trading_hours(self, dt: datetime) -> bool:
-        """判斷指定時間是否在交易時段內（含國定假日），用於過濾秒級明細"""
-        return is_session_open(dt)
