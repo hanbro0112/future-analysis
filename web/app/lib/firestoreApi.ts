@@ -424,7 +424,6 @@ export async function getTodayDailyReport(): Promise<DailyReport | null> {
   dateForQuery = getLastTradingDay(dateForQuery);
   
   const dateStr = formatDateToYYYYMMDD(dateForQuery);
-  console.log(`📅 查詢每日分析日期: ${dateStr} (當前時間: ${hour}:${String(minute).padStart(2, '0')})`);
 
   return getDailyReport(dateStr);
 }
