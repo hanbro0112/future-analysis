@@ -116,67 +116,6 @@ sequenceDiagram
 
 首次建置 VM、防火牆、IAM 與 Cloudflare 設定請見 [infra/gce/README.md](infra/gce/README.md)。部署會重啟服務，建議避開交易時段（13:50–14:55 或休市日）。
 
-## 系統架構（Cloud Run 版本，歷史參考）
-
-> 此為遷移到 GCE 之前的部署架構，保留作為參考；對應的 workflow 為 [deploy-apps.yml](.github/workflows/deploy-apps.yml)，目前仍可手動觸發，但不是主要部署目標。與現行版本的差異：三個服務跑在 Cloud Run，WebSocket 由瀏覽器直連 Cloud Run，並透過 GCP Workflows 在交易時段調整 `min-instances`。
-
-```mermaid
-flowchart TB
-    User(("使用者瀏覽器"))
-    GH["GitHub Actions\n(CI/CD)"]
-    EXCHANGE["Shioaji API\n永豐證券"]
-
-    subgraph CFP["Cloudflare Pages"]
-        WEB["web\nNext.js 靜態匯出"]
-    end
-
-    subgraph GCPBOX["GCP（asia-east1，Firebase 專案）"]
-        direction TB
-        SCHED["Cloud Scheduler\n定時任務 + 日夜盤切換"]
-        WFLOW["GCP Workflows\n調整 Cloud Run min-instances"]
-
-        subgraph RUN["Cloud Run"]
-            L["price-listener"]
-            A["price-analyzer"]
-            B["price-broadcaster"]
-        end
-
-        subgraph FUNC["Cloud Functions"]
-            DR["daily-report"]
-            CHR["chip-report"]
-        end
-
-        PUBSUB[("Pub/Sub")]
-        FIRESTORE[("Firestore")]
-        STORAGE[("Cloud Storage")]
-        AUTH["Firebase Auth"]
-    end
-
-    GH -. 部署 .-> WEB
-    GH -. 部署 .-> RUN
-    GH -. 部署 .-> FUNC
-
-    EXCHANGE -- tick --> L
-    L --> PUBSUB
-    PUBSUB --> A
-    PUBSUB --> B
-    A --> FIRESTORE
-    B --> FIRESTORE
-
-    SCHED --> DR
-    SCHED --> CHR
-    SCHED --> WFLOW
-    WFLOW -. 調整 min-instances .-> RUN
-    DR --> FIRESTORE
-    CHR --> STORAGE
-
-    User --> WEB
-    WEB == WebSocket ==> B
-    WEB == 讀取/即時監聽 ==> FIRESTORE
-    WEB --> STORAGE
-    WEB --> AUTH
-```
-
 ## 資料流程
 
 ```mermaid
@@ -248,7 +187,6 @@ flowchart LR
 | Workflow | 部署對象 |
 | --- | --- |
 | [.github/workflows/deploy-apps-gce.yml](.github/workflows/deploy-apps-gce.yml) | **目前使用**：建置並部署 `price-listener` / `price-analyzer` / `price-broadcaster` 到單一 GCE VM（Docker Compose + Caddy），詳見 [infra/gce/README.md](infra/gce/README.md) |
-| [.github/workflows/deploy-apps.yml](.github/workflows/deploy-apps.yml) | 舊版：建置並部署同三個服務到 Cloud Run（見上方「Cloud Run 版本，歷史參考」） |
 | [.github/workflows/deploy-cron-job.yml](.github/workflows/deploy-cron-job.yml) | 部署 `daily-report` / `chip-report` / `ptt-chat` 到 Cloud Functions |
 | [.github/workflows/deploy-firebase-rules.yml](.github/workflows/deploy-firebase-rules.yml) | 部署 Firestore / Storage 安全規則 |
 | [.github/workflows/deploy-web.yml](.github/workflows/deploy-web.yml) | 將 `web` 以 `next build` 靜態匯出後，透過 `wrangler-action` 部署到 **Cloudflare Pages**（project: `txfutures`） |

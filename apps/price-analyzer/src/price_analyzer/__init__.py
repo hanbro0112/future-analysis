@@ -11,7 +11,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # 添加 apps 目�
 
 from datetime import datetime, timedelta
 from decimal import Decimal
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
 import time
 
@@ -221,24 +220,6 @@ def dict_to_tick(data: dict) -> TickData:
     )
 
 
-class _HealthCheckHandler(BaseHTTPRequestHandler):
-    """Cloud Run 健康檢查用，固定回應 200"""
-
-    def do_GET(self) -> None:
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, format: str, *args: object) -> None:
-        pass
-
-
-def _start_health_check_server() -> None:
-    """在背景 thread 啟動極簡 HTTP server，讓 Cloud Run 判定服務為 healthy"""
-    port = int(os.environ.get("PORT", 8080))
-    server = HTTPServer(("0.0.0.0", port), _HealthCheckHandler)
-    server.serve_forever()
-
-
 def stop_flush_timer(timer_lock: threading.Lock, timer_ref: dict) -> None:
     """停止自動 flush 定時器，並等待正在執行的那一輪結束，避免跟收尾的 flush_all() 同時處理聚合器"""
     with timer_lock:
@@ -351,14 +332,13 @@ def run_analyzer_session(should_continue: ShouldContinue) -> None:
 
 
 def _handle_stop_signal(signum: int, frame: object) -> None:
-    """Cloud Run / Docker 關閉服務（SIGTERM）或 Ctrl+C（SIGINT）時，通知時段迴圈收尾並結束"""
+    """Docker 關閉服務（SIGTERM）或 Ctrl+C（SIGINT）時，通知時段迴圈收尾並結束"""
     print(f"\n\n🛑 收到訊號 {signum}，開始關閉...")
     stop_event.set()
 
 
 def main() -> None:
     """Price Analyzer 主程式：每分鐘判斷是否在啟用窗口，進入窗口就開始一個時段，收盤後收尾並回到待機"""
-    threading.Thread(target=_start_health_check_server, daemon=True).start()
     signal.signal(signal.SIGTERM, _handle_stop_signal)
     signal.signal(signal.SIGINT, _handle_stop_signal)
 

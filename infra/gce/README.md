@@ -10,7 +10,7 @@
 ## 0. 前置變數
 
 ```bash
-export PROJECT_ID="你的 GCP 專案 ID"          # 與 deploy-apps.yml 用的 GCP_PROJECT_ID 相同
+export PROJECT_ID="你的 GCP 專案 ID"          # 與 GitHub Secret GCP_PROJECT_ID 相同
 export REGION="asia-east1"
 export ZONE="asia-east1-c"
 export VM_NAME="price-app"
@@ -159,9 +159,8 @@ gcloud compute ssh --tunnel-through-iap --zone="$ZONE" "$VM_NAME" \
   --command="cd /opt/future-analysis && sudo docker compose ps"
 ```
 
-確認 GCE 版本運作穩定後，再把前端建置用的 `NEXT_PUBLIC_WS_URL` GitHub Secret
-改成 `wss://ws.txfutures.com`，重新跑 `Deploy Web to Cloudflare Pages` 切換流量。
-在那之前 `deploy-apps.yml`（Cloud Run）維持不動，兩者並存互不影響。
+前端建置用的 `NEXT_PUBLIC_WS_URL` GitHub Secret 需設為 `wss://ws.txfutures.com`，
+修改後重新執行 `Deploy Web to Cloudflare Pages`。
 
 ## 查看 Docker Logs
 

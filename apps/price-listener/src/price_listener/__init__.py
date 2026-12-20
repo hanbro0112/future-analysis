@@ -6,7 +6,6 @@ from shioaji import TickFOPv1
 import time
 import threading
 from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -589,24 +588,6 @@ def check_and_reconnect():
     reconnect()
 
 
-class _HealthCheckHandler(BaseHTTPRequestHandler):
-    """Cloud Run 健康檢查用，固定回應 200"""
-
-    def do_GET(self) -> None:
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, format: str, *args: object) -> None:
-        pass
-
-
-def _start_health_check_server() -> None:
-    """在背景 thread 啟動極簡 HTTP server，讓 Cloud Run 判定服務為 healthy"""
-    port = int(os.environ.get("PORT", 8080))
-    server = HTTPServer(("0.0.0.0", port), _HealthCheckHandler)
-    server.serve_forever()
-
-
 def start_listener_session() -> None:
     """建立全新的 Pub/Sub 與 Shioaji 連線並訂閱合約（每個交易時段各一次）"""
     global api_instance, is_session_active, is_subscribed, is_reconnecting, is_stopping, last_reconnect_time
@@ -688,13 +669,12 @@ def run_listener_session(should_continue: ShouldContinue) -> None:
 
 
 def _handle_sigterm(signum: int, frame: object) -> None:
-    """Cloud Run / Docker 關閉服務時送 SIGTERM（不是 KeyboardInterrupt），通知時段迴圈收尾並結束"""
+    """Docker 關閉服務時送 SIGTERM（不是 KeyboardInterrupt），通知時段迴圈收尾並結束"""
     print("\n\n🛑 收到 SIGTERM，開始關閉...")
     stop_event.set()
 
 
 def main() -> None:
-    threading.Thread(target=_start_health_check_server, daemon=True).start()
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     try:

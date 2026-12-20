@@ -18,7 +18,7 @@ def _get_app() -> firebase_admin.App:
     """
     取得（或初始化）Firebase Admin App 實例
 
-    正式環境依賴執行環境綁定的服務帳戶（Cloud Run / GKE 等）透過
+    正式環境依賴執行環境綁定的服務帳戶（GCE VM 等）透過
     Application Default Credentials 自動取得憑證；
     本地開發搭配 FIREBASE_AUTH_EMULATOR_HOST 使用 Auth Emulator，不需要真實憑證。
 

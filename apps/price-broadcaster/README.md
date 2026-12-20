@@ -58,8 +58,6 @@ PORT=8001 uv run --package price-broadcaster python -m price-broadcaster.main
 
 ## 部署
 
-### GCE（目前使用）
-
 由 [.github/workflows/deploy-apps-gce.yml](../../.github/workflows/deploy-apps-gce.yml) 建置 image 並推送到 Artifact Registry，再透過 IAP SSH 在 VM 上以 Docker Compose 重啟，設定見 [infra/gce/README.md](../../infra/gce/README.md)。
 
 ```
@@ -73,10 +71,6 @@ PORT=8001 uv run --package price-broadcaster python -m price-broadcaster.main
 - 前端建置時以 `NEXT_PUBLIC_WS_URL=wss://ws.txfutures.com` 指向此端點（`/ws/price` 路徑由前端補上）
 - `/health` 經 Cloudflare 可用 `curl https://ws.txfutures.com/health` 驗證
 - 重啟期間訊息會留在 Pub/Sub（subscription 保留 10 分鐘），重啟後過期的訊息會被丟棄；已連線的 WebSocket 客戶端會被中斷，前端會自動重連，並重新讀取 Firestore 補齊中斷期間的 K 棒
-
-### Cloud Run（舊版，歷史參考）
-
-由 [.github/workflows/deploy-apps.yml](../../.github/workflows/deploy-apps.yml) 部署（`--allow-unauthenticated`，瀏覽器直連 Cloud Run 網址）。
 
 ## API 端點
 

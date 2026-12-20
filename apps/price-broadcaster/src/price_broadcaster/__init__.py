@@ -390,7 +390,7 @@ async def shutdown_event():
 
 def main() -> None:
     """主函數"""
-    # 預設值同步為 Cloud Run 注入的 PORT 預設值（8080），避免本機測試與正式環境行為不一致
+    # 預設 8080，與 Dockerfile 及 Caddy 反代的埠一致
     port = int(os.environ.get("PORT", 8080))
     print("🚀 Price Broadcaster 啟動中...")
 
