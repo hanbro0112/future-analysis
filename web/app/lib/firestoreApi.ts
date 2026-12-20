@@ -6,6 +6,7 @@ import { collection, query, where, orderBy, limit, getDocs, doc, getDoc, setDoc,
 import type { DocumentData } from 'firebase/firestore';
 import { db } from './firebase';
 import { getLastTradingDay } from './tradingCalendar';
+import { getDaySessionDateKey, getNightSessionDateKey, toCompactDateKey } from './marketSession';
 import type { MinuteBar } from '../types/minuteData';
 import type { PttPush, PttSession } from '../types/pttChat';
 
@@ -14,32 +15,66 @@ export { getLastTradingDay };
 
 type MarketType = 'regular' | 'after_hours';
 
-/** 日盤最後一根 K 棒的文件 ID，結算日提早於 13:30 收盤時改取 1329 */
-const DAY_SESSION_CLOSE_DOC_IDS = ['1344', '1329'] as const;
+/** 日盤最後一根 K 棒（13:44）所在的小時文件；結算日提早於 13:30 收盤時最後一根是 1329，同樣在這份文件裡 */
+const DAY_SESSION_LAST_HOUR_DOC_ID = 'D04';
+
+/** 日盤最後一根 K 棒的 time，結算日提早於 13:30 收盤時改取 1329 */
+const DAY_SESSION_CLOSE_BAR_TIMES = ['1344', '1329'] as const;
+
+/** 小時文件的 session 欄位：日盤 D、夜盤 N（文件 ID 為 D00-D04 / N00-N13，見 apps/price-analyzer 的 hourly_docs） */
+const HOUR_DOC_SESSION: Record<MarketType, 'D' | 'N'> = {
+  regular: 'D',
+  after_hours: 'N',
+};
+
+/** 小時文件內單一分鐘 K 棒的欄位（`bars.{HHMM}`） */
+type HourDocBar = Partial<Omit<MinuteBar, 'timestamp' | 'bid_total' | 'ask_total'>> & {
+  bid_total_vol?: number;
+  ask_total_vol?: number;
+};
+
+/** YYYYMMDD -> YYYY-MM-DD */
+function toDashedDate(date: string): string {
+  return `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
+}
 
 /**
- * 將 Firestore 文件轉成 MinuteBar
+ * 將小時文件內的單一分鐘 K 棒轉成 MinuteBar
+ * @param time K 棒時間（HHMM），即 bars 的 key
+ * @param date 集合日期 YYYYMMDD，K 棒沒有帶 date 時使用
  */
-function toMinuteBar(docData: DocumentData, docId: string, symbol: string, date: string): MinuteBar {
+export function toMinuteBar(bar: HourDocBar, time: string, symbol: string, date: string): MinuteBar {
   return {
-    code: docData.code || symbol,
-    timestamp: docData.timestamp,
-    date: docData.date || date,
-    time: docData.time || docId,
-    market_type: docData.market_type || 'regular',
-    open: docData.open || 0,
-    high: docData.high || 0,
-    low: docData.low || 0,
-    close: docData.close || 0,
-    volume: docData.volume || 0,
-    buy_volume: docData.buy_volume || 0,
-    sell_volume: docData.sell_volume || 0,
-    avg_price: docData.avg_price || 0,
-    tick_count: docData.tick_count || 0,
-    bid_total: docData.total_bid || 0,
-    ask_total: docData.total_ask || 0,
-    analysis: docData.analysis
+    code: symbol,
+    timestamp: '',
+    date: bar.date || toDashedDate(date),
+    time: bar.time || time,
+    market_type: bar.market_type || 'regular',
+    open: bar.open || 0,
+    high: bar.high || 0,
+    low: bar.low || 0,
+    close: bar.close || 0,
+    volume: bar.volume || 0,
+    buy_volume: bar.buy_volume || 0,
+    sell_volume: bar.sell_volume || 0,
+    avg_price: bar.avg_price || 0,
+    tick_count: bar.tick_count || 0,
+    bid_total: bar.bid_total_vol || 0,
+    ask_total: bar.ask_total_vol || 0,
+    analysis: bar.analysis
   };
+}
+
+/**
+ * 展開小時文件：`{ session, bars: { "0845": {...}, "0846": {...} } }` -> MinuteBar[]
+ * 沒有 bars 欄位（舊格式的每分鐘文件）的文件視為沒有資料。
+ */
+function parseHourDoc(docData: DocumentData, symbol: string, date: string): MinuteBar[] {
+  const bars = docData.bars as Record<string, HourDocBar> | undefined;
+  if (!bars || typeof bars !== 'object') {
+    return [];
+  }
+  return Object.entries(bars).map(([time, bar]) => toMinuteBar(bar, time, symbol, date));
 }
 
 /**
@@ -70,39 +105,7 @@ export function sortMinuteBars(data: MinuteBar[]): MinuteBar[] {
 }
 
 /**
- * 將 Firestore Timestamp / Date / ISO 字串轉成 Date，無法辨識時回傳 null
- */
-export function timestampToDate(value: unknown): Date | null {
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : value;
-  }
-  if (typeof value === 'string') {
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
-  }
-  if (value && typeof (value as { toDate?: unknown }).toDate === 'function') {
-    return (value as { toDate: () => Date }).toDate();
-  }
-  return null;
-}
-
-/**
- * 取得一批 K 棒中最新的 timestamp，作為增量查詢的游標
- * （timestamp 為 K 棒真實時間，夜盤跨午夜後仍單調遞增，不受 time 欄位回捲影響）
- */
-export function getLatestBarTimestamp(bars: MinuteBar[]): Date | null {
-  let latest: Date | null = null;
-  for (const bar of bars) {
-    const current = timestampToDate(bar.timestamp);
-    if (current && (!latest || current.getTime() > latest.getTime())) {
-      latest = current;
-    }
-  }
-  return latest;
-}
-
-/**
- * 將增量資料合併進既有資料（同盤別 + time 相同者以新資料覆蓋），並重新排序
+ * 將新資料合併進既有資料（同盤別 + time 相同者以新資料覆蓋），並重新排序
  */
 export function mergeMinuteBars(existing: MinuteBar[], incoming: MinuteBar[]): MinuteBar[] {
   const merged = new Map<string, MinuteBar>();
@@ -117,10 +120,14 @@ export function mergeMinuteBars(existing: MinuteBar[], incoming: MinuteBar[]): M
 
 /**
  * 取得指定日期的所有分鐘資料
+ *
+ * 每份小時文件收一個小時的分鐘 K 棒（日盤 D00-D04、夜盤 N00-N13），一個交易日最多讀 19 份。
+ * 指定盤別時用 `session` 等值條件只讀該盤別的文件（單一欄位等值條件，不需要 composite index）。
+ *
  * @param symbol 商品代碼 (例如: MXF)
  * @param date 日期 (格式: YYYYMMDD)
  * @param marketType 盤別過濾 ('regular' = 日盤, 'after_hours' = 夜盤, undefined = 全部)
- * @returns 分鐘資料陣列
+ * @returns 分鐘資料陣列（已排序）
  */
 export async function getMinuteData(
   symbol: string,
@@ -130,20 +137,18 @@ export async function getMinuteData(
   try {
     const collectionPath = `market/${symbol}/${date}`;
 
-    // 指定盤別時用 where 等值條件只讀該盤別的文件（不搭配 orderBy，避免每天都要建立 composite index），
-    // 排序改在讀取後於前端處理；未指定盤別則維持整集合依 time 排序
     const q = marketType
-      ? query(collection(db, collectionPath), where('market_type', '==', marketType))
-      : query(collection(db, collectionPath), orderBy('time', 'asc'));
+      ? query(collection(db, collectionPath), where('session', '==', HOUR_DOC_SESSION[marketType]))
+      : query(collection(db, collectionPath));
 
     const querySnapshot = await getDocs(q);
     const data: MinuteBar[] = [];
 
     querySnapshot.forEach((docSnap) => {
-      data.push(toMinuteBar(docSnap.data(), docSnap.id, symbol, date));
+      data.push(...parseHourDoc(docSnap.data(), symbol, date));
     });
 
-    return marketType ? sortMinuteBars(data) : data;
+    return sortMinuteBars(data);
   } catch (error) {
     console.error('❌ 讀取分鐘資料失敗:', error);
     if (error instanceof Error) {
@@ -154,77 +159,20 @@ export async function getMinuteData(
 }
 
 /**
- * 增量讀取：只取 timestamp 大於等於游標的新資料
- *
- * 使用 timestamp（K 棒真實時間）而非 time 當游標：夜盤過 00:00 的資料寫在前一天集合、
- * time 會排到集合最前面，但 timestamp 仍依真實時序遞增，所以不會取回整個集合。
- * 取「大於等於」是為了多讀游標那一筆（約 1 筆），避免最後一根 K 棒事後被更新或延遲寫入而漏掉。
- * 盤別在前端過濾（where 搭配 timestamp 範圍需要 composite index），增量資料量很小。
- *
- * @param symbol 商品代碼
- * @param date 日期 (格式: YYYYMMDD)，即集合 ID
- * @param after 游標時間（通常為已載入資料中最新一筆的 timestamp）
- * @param marketType 盤別過濾
- * @returns 新增（或被更新）的分鐘資料，讀取失敗回傳空陣列
- */
-export async function getMinuteDataAfter(
-  symbol: string,
-  date: string,
-  after: Date,
-  marketType?: MarketType
-): Promise<MinuteBar[]> {
-  try {
-    const q = query(
-      collection(db, `market/${symbol}/${date}`),
-      where('timestamp', '>=', after),
-      orderBy('timestamp', 'asc')
-    );
-
-    const querySnapshot = await getDocs(q);
-    const data: MinuteBar[] = [];
-
-    querySnapshot.forEach((docSnap) => {
-      data.push(toMinuteBar(docSnap.data(), docSnap.id, symbol, date));
-    });
-
-    return marketType ? data.filter((bar) => bar.market_type === marketType) : data;
-  } catch (error) {
-    console.error('❌ 增量讀取分鐘資料失敗:', error);
-    return [];
-  }
-}
-
-/**
- * 取得日盤的查詢日期 (YYYYMMDD)：08:30 前使用前一天，並排除週末與國定假日
+ * 取得日盤的查詢日期 (YYYYMMDD)：以台北時區判斷，08:30 前使用前一天，並排除週末與國定假日
  */
 export function getDaySessionDate(now: Date = new Date()): string {
-  const timeInMinutes = now.getHours() * 60 + now.getMinutes();
-
-  let dateForQuery = now;
-  if (timeInMinutes < 8 * 60 + 30) {
-    dateForQuery = new Date(now);
-    dateForQuery.setDate(dateForQuery.getDate() - 1);
-  }
-
-  return formatDateToYYYYMMDD(getLastTradingDay(dateForQuery));
+  return toCompactDateKey(getDaySessionDateKey(now));
 }
 
 /**
- * 取得夜盤的查詢日期 (YYYYMMDD)：
- * - 00:00-14:49 使用前一天的夜盤資料
- * - 14:50-23:59 使用當天的夜盤資料
+ * 取得夜盤的查詢日期 (YYYYMMDD)：以台北時區判斷
+ * - 00:00-14:50 使用前一個交易日的夜盤資料
+ * - 14:51-23:59 使用當天的夜盤資料
  * 並排除週末與國定假日
  */
 export function getNightSessionDate(now: Date = new Date()): string {
-  const timeInMinutes = now.getHours() * 60 + now.getMinutes();
-
-  let dateForQuery = now;
-  if (timeInMinutes < 14 * 60 + 50) {
-    dateForQuery = new Date(now);
-    dateForQuery.setDate(dateForQuery.getDate() - 1);
-  }
-
-  return formatDateToYYYYMMDD(getLastTradingDay(dateForQuery));
+  return toCompactDateKey(getNightSessionDateKey(now));
 }
 
 /**
@@ -240,8 +188,8 @@ export async function getTodayDaySession(symbol: string): Promise<MinuteBar[]> {
 /**
  * 取得今日夜盤資料
  * 夜盤跨日邏輯：
- * - 00:00-14:49 使用前一天的夜盤資料
- * - 14:50-23:59 使用當天的夜盤資料
+ * - 00:00-14:50 使用前一個交易日的夜盤資料
+ * - 14:51-23:59 使用當天的夜盤資料
  * @param symbol 商品代碼 (例如: MXF)
  * @returns 夜盤分鐘資料陣列
  */
@@ -251,7 +199,7 @@ export async function getTodayNightSession(symbol: string): Promise<MinuteBar[]>
 
 /**
  * 取得今日資料（日盤 + 夜盤）
- * 日盤與夜盤落在同一天集合時（14:50 之後）只讀一次再切分，避免同一集合重複讀取
+ * 日盤與夜盤落在同一天集合時（14:51 之後）只讀一次再切分，避免同一集合重複讀取
  * @param symbol 商品代碼 (例如: MXF)
  * @returns 分鐘資料陣列（日盤在前，夜盤在後）
  */
@@ -280,15 +228,34 @@ export async function getTodayMinuteData(symbol: string): Promise<MinuteBar[]> {
 
 /**
  * 取得指定日期日盤的收盤價（用於漲跌幅參考價）
- * 直接讀日盤最後一根 K 棒（1344）；結算日 13:30 收盤則改讀 1329。每次最多讀 2 筆文件。
+ * 讀日盤最後一份小時文件（D04）裡最後一根 K 棒（1344）；結算日 13:30 收盤則取 1329。只讀 1 份文件。
+ *
+ * 小時文件格式上線前的日期沒有 D04，改讀舊格式的每分鐘文件（`{date}/1344`、`{date}/1329`，最多 2 筆）；
+ * 舊資料超過 3 個月後被清除，這段相容讀取之後即可移除。
+ *
  * @param symbol 商品代碼 (例如: MXF)
  * @param date 日期 (格式: YYYYMMDD)
- * @returns 收盤價，兩根都讀不到（或讀取失敗）則回傳 null
+ * @returns 收盤價，讀不到（或讀取失敗）則回傳 null
  */
 export async function getDaySessionClosePrice(symbol: string, date: string): Promise<number | null> {
-  for (const docId of DAY_SESSION_CLOSE_DOC_IDS) {
+  try {
+    const docSnap = await getDoc(doc(db, `market/${symbol}/${date}/${DAY_SESSION_LAST_HOUR_DOC_ID}`));
+    if (docSnap.exists()) {
+      const bars = docSnap.data()?.bars as Record<string, { close?: number }> | undefined;
+      for (const time of DAY_SESSION_CLOSE_BAR_TIMES) {
+        const close = bars?.[time]?.close;
+        if (typeof close === 'number' && close > 0) {
+          return close;
+        }
+      }
+    }
+  } catch (error) {
+    console.error(`❌ 讀取日盤收盤價失敗 (${date}/${DAY_SESSION_LAST_HOUR_DOC_ID}):`, error);
+  }
+
+  for (const time of DAY_SESSION_CLOSE_BAR_TIMES) {
     try {
-      const docSnap = await getDoc(doc(db, `market/${symbol}/${date}/${docId}`));
+      const docSnap = await getDoc(doc(db, `market/${symbol}/${date}/${time}`));
       if (docSnap.exists()) {
         const close = docSnap.data()?.close;
         if (typeof close === 'number' && close > 0) {
@@ -296,7 +263,7 @@ export async function getDaySessionClosePrice(symbol: string, date: string): Pro
         }
       }
     } catch (error) {
-      console.error(`❌ 讀取日盤收盤價失敗 (${date}/${docId}):`, error);
+      console.error(`❌ 讀取日盤收盤價失敗 (${date}/${time}):`, error);
     }
   }
   return null;
@@ -457,13 +424,23 @@ export async function getTodayDailyReport(): Promise<DailyReport | null> {
   dateForQuery = getLastTradingDay(dateForQuery);
   
   const dateStr = formatDateToYYYYMMDD(dateForQuery);
-  console.log(`📅 查詢每日分析日期: ${dateStr} (當前時間: ${hour}:${String(minute).padStart(2, '0')})`);
 
   return getDailyReport(dateStr);
 }
 
+/** PTT 分片文件 ID：第 1 片為 `{date}_{session}`，之後為 `{date}_{session}_p{n}` */
+function getPttPartDocId(baseDocId: string, part: number): string {
+  return part <= 1 ? baseDocId : `${baseDocId}_p${part}`;
+}
+
 /**
  * 監聽指定日期與盤別的 PTT Stock 板閒聊訊息
+ *
+ * 單一文件有 1 MiB 上限，後端會把推文分成多片（見 getPttPartDocId），換片時在寫滿的那一片標記
+ * `is_full: true`。這裡逐片以單一文件訂閱（不用集合查詢，security rules 只需評估 get），
+ * 看到 `is_full` 就接著訂閱下一片；已寫滿的分片不再變動，每分鐘只會推送最新那一片。
+ * 所有已訂閱分片的第一次快照都到齊後才回呼，避免只有前幾片時讓已讀位置還原誤判。
+ *
  * @param session 'intraday' (盤中閒聊) | 'afterhours' (盤後閒聊)
  * @param date 日期 (格式: YYYYMMDD)
  * @param callback 訊息更新回調函數
@@ -474,23 +451,48 @@ export function subscribeToPttPosts(
   date: string,
   callback: (posts: PttPush[]) => void
 ): Unsubscribe {
-  const docId = `${date}_${session}`;
-  const docRef = doc(db, 'pttPosts', docId);
+  const baseDocId = `${date}_${session}`;
+  const unsubscribers = new Map<number, Unsubscribe>();
+  const partPosts = new Map<number, PttPush[]>();
+  let isClosed = false;
 
-  return onSnapshot(docRef, (docSnap) => {
-    const data = docSnap.data();
-    const posts = (data?.posts as PttPush[] | undefined) || [];
-    const updatedAt = data?.updated_at?.toDate?.() ?? data?.updated_at ?? null;
+  const emit = () => {
+    if (isClosed || partPosts.size < unsubscribers.size) return;
 
-    // TODO(debug): 排查前端收不到 PTT 訊息問題，之後移除
-    console.log(
-      `[PTT DEBUG] pttPosts/${docId} exists=${docSnap.exists()} posts=${posts.length} updated_at=${updatedAt}`
-    );
+    const merged: PttPush[] = [];
+    for (let part = 1; partPosts.has(part); part += 1) {
+      merged.push(...(partPosts.get(part) as PttPush[]));
+    }
+    callback(merged);
+  };
 
-    callback(posts);
-  }, (error) => {
-    console.error(`❌ 監聽 PTT 閒聊訊息失敗 (pttPosts/${docId}):`, error);
-  });
+  const listenToPart = (part: number) => {
+    if (unsubscribers.has(part)) return;
+
+    const docId = getPttPartDocId(baseDocId, part);
+    unsubscribers.set(part, onSnapshot(doc(db, 'pttPosts', docId), (docSnap) => {
+      const data = docSnap.data();
+      partPosts.set(part, (data?.posts as PttPush[] | undefined) || []);
+
+      if (data?.is_full === true) {
+        listenToPart(part + 1);
+      }
+      emit();
+    }, (error) => {
+      console.error(`❌ 監聽 PTT 閒聊訊息失敗 (pttPosts/${docId}):`, error);
+      // 單一分片失敗時視為沒有資料（已收到過則保留），避免其他分片永遠等不到回呼
+      if (!partPosts.has(part)) partPosts.set(part, []);
+      emit();
+    }));
+  };
+
+  listenToPart(1);
+
+  return () => {
+    isClosed = true;
+    unsubscribers.forEach((unsubscribe) => unsubscribe());
+    unsubscribers.clear();
+  };
 }
 
 /**

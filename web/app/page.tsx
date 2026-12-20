@@ -2,7 +2,12 @@
 
 /**
  * 期貨資訊分析首頁
- * 顯示台指期分鐘級走勢圖與報價資訊
+ * 顯示台指期即時走勢圖與報價資訊
+ *
+ * 資料流：
+ * - 初始化：讀一次 Firestore 小時文件（日盤 D00-D04、夜盤 N00-N13，最多 19 份）。
+ * - 之後：price-analyzer 每秒透過 WebSocket 推送「目前分鐘 + 上一分鐘」的最新 K 棒，只更新走勢圖最後一根，不再輪詢 Firestore。
+ * - 補讀：WebSocket 斷線後重連、收盤被 4403 關閉、或盤別／交易日換日（見 getSessionSyncKey）時，重新讀一次 Firestore。
  */
 
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
@@ -13,145 +18,70 @@ import ChipReportCard from './components/ChipReportCard';
 import ThemeToggle from './components/ThemeToggle';
 import LoginScreen from './components/LoginScreen';
 import { useWebSocket } from './lib/useWebSocket';
-import { isInTradingHours } from './lib/tradingHours';
 import { useAuth } from './lib/AuthContext';
 import { auth } from './lib/firebase';
 import { onIdTokenChanged } from 'firebase/auth';
 import { resolveWsUrl } from './lib/wsUrl';
 
-import { 
-  getTodayMinuteData, 
-  getTodayDaySession, 
-  getTodayNightSession,
-  getMinuteDataAfter,
+import {
+  getTodayMinuteData,
   getDaySessionClosePrice,
-  getDaySessionDate as getDaySessionCollectionDate,
-  getNightSessionDate as getNightSessionCollectionDate,
-  getLatestBarTimestamp,
-  mergeMinuteBars,
-  formatDateToYYYYMMDD,
-  getLastTradingDay,
   getTodayDailyReport,
   type DailyReport
 } from './lib/firestoreApi';
-import { isTradingDay } from './lib/tradingCalendar';
-import type { TaifexQuote } from './types/futures';
-import type { MinuteBar, MinuteChartPoint, AnalysisResult } from './types/minuteData';
+import {
+  getDaySessionDateKey,
+  getDefaultMarketType,
+  getNightSessionDateKey,
+  getReferencePriceDates,
+  getSessionSyncKey,
+  type MarketType,
+  type ReferencePriceDates
+} from './lib/marketSession';
+import { applyRealtimeBars } from './lib/realtimeBars';
+import { generateQuoteFromMinuteData, toChartPoints } from './lib/dashboardData';
+import type { MinuteBar } from './types/minuteData';
 
 // Price Broadcaster WebSocket 網址（本地開發預設連 localhost，正式環境由環境變數指定）
 // resolveWsUrl 會自動修正 http(s) 開頭、缺少 /ws/price 路徑等常見設定失誤
 const WS_URL = resolveWsUrl(process.env.NEXT_PUBLIC_WS_URL);
 
-/**
- * 根據當前時間判斷預設盤面類型（包含延後 3 分鐘以更新最後一筆資料）
- * - 日盤時段（週一至週五 08:45-13:48）=> 'regular'
- * - 夜盤時段（週一至週五 15:00-次日 05:03）=> 'after_hours'
- * - 週六、週日與國定假日全天 => 'after_hours'（顯示前一交易日夜盤資料）
- */
-const getDefaultMarketType = (): 'regular' | 'after_hours' => {
-  const now = new Date();
-  const hours = now.getHours();
-  const minutes = now.getMinutes();
-  const totalMinutes = hours * 60 + minutes;
-
-  // 週末與國定假日全天 => 夜盤
-  if (!isTradingDay(now)) {
-    return 'after_hours';
-  }
-
-  // 交易日判斷時間段
-  // 日盤時段：08:45-13:48 (525-828 分鐘) - 延後 3 分鐘以更新最後一筆
-  const daySessionStart = 8 * 60 + 45; // 525
-  const daySessionEnd = 13 * 60 + 48; // 828 (原本 13:45 + 3 分鐘)
-
-  // 夜盤時段：15:00-05:03 - 延後 3 分鐘以更新最後一筆
-  const nightSessionStart = 15 * 60; // 900
-
-  if (totalMinutes >= daySessionStart && totalMinutes <= daySessionEnd) {
-    // 日盤時段
-    return 'regular';
-  } else if (totalMinutes >= nightSessionStart || totalMinutes < 5 * 60 + 3) {
-    // 夜盤時段（15:00 之後或 05:03 之前）
-    return 'after_hours';
-  } else {
-    // 其他時間（05:03-08:45 或 13:48-15:00）=> 預設夜盤
-    return 'after_hours';
-  }
-};
+/** 檢查盤別／交易日是否換日（需要重新讀取 Firestore）的間隔 */
+const SYNC_CHECK_INTERVAL_MS = 15000;
 
 /**
- * 獲取日盤的交易日期
- * 邏輯：08:30 前顯示前一個交易日的日盤
- * @returns 當前交易日
+ * 將 YYYY-MM-DD 格式化為 MM/DD
  */
-const getDaySessionDate = (): Date => {
-  const now = new Date();
-  const hour = now.getHours();
-  const minute = now.getMinutes();
-  const timeInMinutes = hour * 60 + minute;
-  
-  // 08:30 前使用前一天的日期
-  let dateForSession = now;
-  if (timeInMinutes < 8 * 60 + 30) {  // 小於 08:30
-    dateForSession = new Date(now);
-    dateForSession.setDate(dateForSession.getDate() - 1);
-  }
-  
-  return getLastTradingDay(dateForSession);
-};
-
-/**
- * 判斷當前是否在交易時段內（包含延後 3 分鐘以更新最後一筆資料）
- * @returns 是否在交易時段（日盤或夜盤）
- */
-
-
-/**
- * 獲取夜盤的交易日期
- * 夜盤跨日邏輯：
- * - 00:00-14:49 使用前一天的夜盤資料
- * - 14:50-23:59 使用當天的夜盤資料
- * @returns 夜盤對應的交易日
- */
-const getNightSessionDate = (): Date => {
-  const now = new Date();
-  const hour = now.getHours();
-  const minute = now.getMinutes();
-  const timeInMinutes = hour * 60 + minute;
-  
-  // 14:50 前使用前一天的日期
-  let dateForQuery = now;
-  if (timeInMinutes < 14 * 60 + 50) {  // 小於 14:50
-    dateForQuery = new Date(now);
-    dateForQuery.setDate(dateForQuery.getDate() - 1);
-  }
-  
-  return getLastTradingDay(dateForQuery);
-};
-
-/**
- * 格式化日期為 MM/DD 格式
- */
-const formatDate = (date: Date): string => {
-  const month = (date.getMonth() + 1).toString().padStart(2, '0');
-  const day = date.getDate().toString().padStart(2, '0');
-  return `${month}/${day}`;
-};
+const formatDateKey = (dateKey: string): string => dateKey.slice(5).replace('-', '/');
 
 /**
  * 獲取日盤顯示文字
  */
 const getDaySessionLabel = (): string => {
-  const date = getDaySessionDate();
-  return `日盤 ${formatDate(date)} (08:45-13:45)`;
+  return `日盤 ${formatDateKey(getDaySessionDateKey())} (08:45-13:45)`;
 };
 
 /**
  * 獲取夜盤顯示文字
  */
 const getNightSessionLabel = (): string => {
-  const date = getNightSessionDate();
-  return `夜盤 ${formatDate(date)} (15:00-05:00)`;
+  return `夜盤 ${formatDateKey(getNightSessionDateKey())} (15:00-05:00)`;
+};
+
+/**
+ * 取得日盤與夜盤的參考價（用於漲跌幅計算），只靠日期推算，不需等分鐘資料載入
+ * - 夜盤：使用夜盤所屬交易日當天的日盤收盤價
+ * - 日盤：使用前一交易日日盤收盤價
+ * 兩個收盤價各讀一份小時文件並行取得，讀不到時回傳 null（由呼叫端退回開盤價）
+ */
+const fetchReferencePrices = async (
+  dates: ReferencePriceDates
+): Promise<{ day: number | null; night: number | null }> => {
+  const [day, night] = await Promise.all([
+    getDaySessionClosePrice('MXF', dates.day),
+    getDaySessionClosePrice('MXF', dates.night)
+  ]);
+  return { day, night };
 };
 
 export default function Home() {
@@ -173,29 +103,21 @@ export default function Home() {
 }
 
 function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
-  // 分鐘級資料狀態
-  const [allMinuteData, setAllMinuteData] = useState<MinuteBar[]>([]); // 所有資料
-  // 供定時器（閉包只建立一次）讀取最新的全部資料，增量合併必須建立在最新資料上
-  const allMinuteDataRef = useRef<MinuteBar[]>([]);
-  // 各盤別目前已載入的「盤別_集合日期」，一致時只做增量讀取，換日／換集合時改整批重讀
-  const loadedSessionKeysRef = useRef<Record<'regular' | 'after_hours', string | null>>({
-    regular: null,
-    after_hours: null
-  });
-  const [minuteData, setMinuteData] = useState<MinuteBar[]>([]); // 當前顯示的資料
-  const [chartData, setChartData] = useState<MinuteChartPoint[]>([]);
-  const [dayChartData, setDayChartData] = useState<MinuteChartPoint[]>([]); // 日盤圖表資料
-  const [nightChartData, setNightChartData] = useState<MinuteChartPoint[]>([]); // 夜盤圖表資料
-  const [quote, setQuote] = useState<TaifexQuote | null>(null);
-  const [latestAnalysis, setLatestAnalysis] = useState<AnalysisResult | null>(null);
-  const [latestTime, setLatestTime] = useState<string>('');
+  // 單一資料來源：日盤與夜盤全部的分鐘 K 棒；走勢圖、報價、分析都由它推導
+  const [allMinuteData, setAllMinuteData] = useState<MinuteBar[]>([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [marketType, setMarketType] = useState<'regular' | 'after_hours'>(getDefaultMarketType()); // 根據當前時間判斷預設盤面
-  const [isMarketTypeManuallySelected, setIsMarketTypeManuallySelected] = useState(false);
+  const [marketType, setMarketType] = useState<MarketType>(getDefaultMarketType()); // 根據當前時間判斷預設盤面
+  // 供 interval／非同步函式讀取最新的手動選擇狀態（閉包只建立一次）
+  const isManualRef = useRef(false);
   const [dayReferencePrice, setDayReferencePrice] = useState<number | null>(null); // 日盤漲跌幅參考價
   const [nightReferencePrice, setNightReferencePrice] = useState<number | null>(null); // 夜盤漲跌幅參考價
   const [dailyReport, setDailyReport] = useState<DailyReport | null>(null); // 每日分析報告
   const [isDailyReportLoading, setIsDailyReportLoading] = useState(true); // 每日分析載入狀態
+
+  // 目前已載入資料對應的盤別／交易日同步鍵，與最新的不同時代表換日或換盤，需重新讀取
+  const loadedSyncKeyRef = useRef<string | null>(null);
+  const isSyncingRef = useRef(false);
+  const syncQueuedRef = useRef(false);
 
   // 是否已登入，用來決定是否開始建立 WebSocket 連線
   const [isSignedIn, setIsSignedIn] = useState(false);
@@ -216,257 +138,101 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
     try {
       const token = await firebaseUser.getIdToken(forceRefresh);
       return `${WS_URL}?token=${encodeURIComponent(token)}`;
-    } catch (err) {
+    } catch {
       return null;
     }
   }, []);
 
-  // WebSocket 即時報價連接（尚未登入前不建立連線）
-  const { prices: realtimePrices, isConnected: wsConnected } = useWebSocket(
+  // WebSocket 即時 K 棒（尚未登入前不建立連線）
+  const { prices: realtimePrices, bars: realtimeBars, isConnected: wsConnected, resyncCount } = useWebSocket(
     isSignedIn ? getWsUrl : null
   );
 
-  // 使用 useMemo 提取即時報價，避免不必要的重新渲染
-  const realtimePrice = useMemo(() => {
-    return Object.values(realtimePrices)[0] || null;
-  }, [realtimePrices]);
-
-  // 使用 useMemo 計算當前參考價格
-  const currentReferencePrice = useMemo(() => {
-    return marketType === 'regular' ? dayReferencePrice : nightReferencePrice;
-  }, [marketType, dayReferencePrice, nightReferencePrice]);
-
-  const resolveMarketType = (
-    data: MinuteBar[],
-    preferredMarketType: 'regular' | 'after_hours'
-  ): 'regular' | 'after_hours' => {
-    const hasPreferredData = data.some(bar => bar.market_type === preferredMarketType);
-
-    if (hasPreferredData) {
-      return preferredMarketType;
-    }
-
-    // 若偏好盤面沒有資料，退回最新資料所屬盤面
-    return data[data.length - 1].market_type;
-  };
+  const realtimePrice = useMemo(() => Object.values(realtimePrices)[0] || null, [realtimePrices]);
+  const latestRealtimeBar = useMemo(() => Object.values(realtimeBars)[0] ?? null, [realtimeBars]);
 
   /**
-   * 取得日盤與夜盤的參考價（用於漲跌幅計算），只靠日期推算，不需等分鐘資料載入
-   * - 夜盤：使用當天日盤收盤價
-   * - 日盤：使用前一交易日日盤收盤價
-   * 兩個收盤價各只讀一筆文件並行取得，讀不到時回傳 null（由呼叫端退回開盤價）
+   * 從 Firestore 讀取今天的分鐘資料與參考價並套用到畫面
+   * 讀取失敗（或讀到空資料）時，若仍是同一個盤面就保留畫面上由 WebSocket 累積的資料
    */
-  const fetchReferencePrices = async (): Promise<{ day: number | null; night: number | null }> => {
-    const dayDate = getDaySessionDate();
-    const previousDay = new Date(dayDate);
-    previousDay.setDate(previousDay.getDate() - 1);
+  const loadSnapshot = useCallback(async (): Promise<void> => {
+    const syncKey = getSessionSyncKey();
+    const referenceDates = getReferencePriceDates();
+    const isSameSession = loadedSyncKeyRef.current === syncKey;
 
-    const dayRefDateStr = formatDateToYYYYMMDD(getLastTradingDay(previousDay));
-    const nightRefDateStr = formatDateToYYYYMMDD(getNightSessionDate());
-
-    const [day, night] = await Promise.all([
-      getDaySessionClosePrice('MXF', dayRefDateStr),
-      getDaySessionClosePrice('MXF', nightRefDateStr)
-    ]);
-    console.log('🔵 參考價 - 日盤（前一交易日收盤）:', day, dayRefDateStr, '夜盤（當天日盤收盤）:', night, nightRefDateStr);
-    return { day, night };
-  };
-
-  // 從分鐘資料生成報價資訊
-  const generateQuoteFromMinuteData = (data: MinuteBar[], refPrice: number): TaifexQuote | null => {
-    if (data.length === 0) return null;
-
-    // 使用參考價作為基準
-    const basePrice = refPrice;
-    const lastBar = data[data.length - 1];
-    const lastPrice = lastBar.close;
-    const highPrice = Math.max(...data.map(bar => bar.high));
-    const lowPrice = Math.min(...data.map(bar => bar.low));
-    const volume = data.reduce((sum, bar) => sum + bar.volume, 0);
-    const change = lastPrice - basePrice;
-    const changePercent = (change / basePrice) * 100;
-
-    // 修復日期解析：確保正確格式
-    let updateTime: Date;
     try {
-      // 嘗試多種解析方式
-      if (lastBar.date && lastBar.time) {
-        let timeStr = lastBar.time;
-        
-        // 處理 HHMM 格式（沒有冒號）
-        if (!timeStr.includes(':')) {
-          // 將 '1117' 轉換為 '11:17'
-          if (timeStr.length === 4) {
-            timeStr = `${timeStr.slice(0, 2)}:${timeStr.slice(2)}`;
-          } else if (timeStr.length === 3) {
-            // 處理 '917' -> '09:17'
-            timeStr = `0${timeStr.slice(0, 1)}:${timeStr.slice(1)}`;
-          }
-        }
-        
-        // 方法1：標準 ISO 格式
-        let dateTimeStr = `${lastBar.date}T${timeStr}:00`;
-        updateTime = new Date(dateTimeStr);
-        
-        // 夜盤跨日修正：如果是夜盤且時間在 00:00-05:59，日期需要加一天
-        const [hour] = timeStr.split(':').map(Number);
-        if (lastBar.market_type === 'after_hours' && hour >= 0 && hour < 6) {
-          updateTime.setDate(updateTime.getDate() + 1);
-        }
-        
-        // 如果解析失敗，嘗試其他方式
-        if (isNaN(updateTime.getTime())) {
-          // 方法2：分別解析日期和時間
-          const [year, month, day] = lastBar.date.split('-').map(Number);
-          const [h, minute] = timeStr.split(':').map(Number);
-          updateTime = new Date(year, month - 1, day, h, minute);
-          
-          // 夜盤跨日修正
-          if (lastBar.market_type === 'after_hours' && h >= 0 && h < 6) {
-            updateTime.setDate(updateTime.getDate() + 1);
-          }
-        }
-      } else {
-        // 如果資料不完整，使用當前時間
-        updateTime = new Date();
-      }
-      
-      // 最後檢查：如果還是無效，使用當前時間
-      if (isNaN(updateTime.getTime())) {
-        updateTime = new Date();
+      const [data, referencePrices] = await Promise.all([
+        getTodayMinuteData('MXF'), // 台指期商品代碼
+        fetchReferencePrices(referenceDates)
+      ]);
+      loadedSyncKeyRef.current = syncKey;
+
+      setAllMinuteData((prev) => (data.length === 0 && isSameSession ? prev : data));
+
+      // 參考價讀不到時：同一個盤面沿用原值，否則退回該盤第一筆開盤價
+      const firstOpen = (type: MarketType): number =>
+        data.find((bar) => bar.market_type === type)?.open ?? 0;
+      setDayReferencePrice((prev) =>
+        referencePrices.day ?? (isSameSession && prev ? prev : firstOpen('regular')));
+      setNightReferencePrice((prev) =>
+        referencePrices.night ?? (isSameSession && prev ? prev : firstOpen('after_hours')));
+
+      // 依時間規則決定盤面；使用者手動選過就維持，該盤沒有資料就顯示空盤
+      if (!isManualRef.current) {
+        setMarketType(getDefaultMarketType());
       }
     } catch (error) {
-      updateTime = new Date();
+      console.error('❌ 載入分鐘資料失敗:', error);
     }
-
-    return {
-      symbol: 'MXF',
-      name: '台指期',
-      lastPrice,
-      openPrice: basePrice,
-      highPrice,
-      lowPrice,
-      volume,
-      change,
-      changePercent,
-      updateTime
-    };
-  };
-
-  // 載入分鐘級資料（首次載入全部資料）
-  useEffect(() => {
-    async function loadMinuteData() {
-      setIsLoading(true);
-      
-      try {
-        // 分鐘資料與參考價並行取得，全部就緒後才一起更新狀態，避免定時器拿到尚未算出的參考價
-        const [data, referencePrices] = await Promise.all([
-          getTodayMinuteData('MXF'), // 台指期商品代碼
-          fetchReferencePrices()
-        ]);
-        
-        // 記錄初始載入的集合日期，之後的輪詢才知道可以用增量讀取
-        loadedSessionKeysRef.current = {
-          regular: `regular_${getDaySessionCollectionDate()}`,
-          after_hours: `after_hours_${getNightSessionCollectionDate()}`
-        };
-
-        if (data.length > 0) {
-          allMinuteDataRef.current = data;
-          setAllMinuteData(data); // 儲存所有資料
-
-          // 預設使用時間判斷的盤面，若無資料則退回最新資料盤面
-          const defaultMarketType = getDefaultMarketType();
-          const resolvedMarketType = resolveMarketType(data, defaultMarketType);
-          setMarketType(resolvedMarketType);
-
-          // 分離日盤和夜盤數據
-          const dayData = data.filter(bar => bar.market_type === 'regular');
-          const nightData = data.filter(bar => bar.market_type === 'after_hours');
-
-          // 轉換為圖表資料 - 日盤
-          const dayChartPoints: MinuteChartPoint[] = dayData.map(bar => ({
-            time: bar.time,
-            avg_price: bar.avg_price,
-            high: bar.high,
-            low: bar.low,
-            volume: bar.volume,
-            buy_volume: bar.buy_volume,
-            sell_volume: bar.sell_volume,
-            taiex: bar.analysis?.basis != null ? bar.avg_price - bar.analysis.basis : undefined
-          }));
-          setDayChartData(dayChartPoints);
-
-          // 轉換為圖表資料 - 夜盤
-          const nightChartPoints: MinuteChartPoint[] = nightData.map(bar => ({
-            time: bar.time,
-            avg_price: bar.avg_price,
-            high: bar.high,
-            low: bar.low,
-            volume: bar.volume,
-            buy_volume: bar.buy_volume,
-            sell_volume: bar.sell_volume
-          }));
-          setNightChartData(nightChartPoints);
-
-          // 根據解析後的市場類型過濾資料
-          const filteredData = data.filter(bar => bar.market_type === resolvedMarketType);
-          setMinuteData(filteredData);
-          
-          // 轉換為圖表資料（當前顯示的資料，保持向後兼容）
-          const chartPoints: MinuteChartPoint[] = filteredData.map(bar => ({
-            time: bar.time,
-            avg_price: bar.avg_price,
-            high: bar.high,
-            low: bar.low,
-            volume: bar.volume,
-            buy_volume: bar.buy_volume,
-            sell_volume: bar.sell_volume
-          }));
-          setChartData(chartPoints);
-          
-          // 日盤和夜盤的參考價格（用於漲跌幅計算），讀不到時退回當前盤別第一筆開盤價
-          const dayRefPrice = referencePrices.day ?? dayData[0]?.open ?? 0;
-          const nightRefPrice = referencePrices.night ?? nightData[0]?.open ?? 0;
-          setDayReferencePrice(dayRefPrice);
-          setNightReferencePrice(nightRefPrice);
-          console.log('📍 初始化基準價 - 日盤:', dayRefPrice, '夜盤:', nightRefPrice);
-          
-          // 更新報價資訊（依目前盤面）
-          const refPrice = resolvedMarketType === 'regular' ? dayRefPrice : nightRefPrice;
-          const quoteData = generateQuoteFromMinuteData(filteredData, refPrice);
-          setQuote(quoteData);
-          
-          // 取得最新的分析結果
-          const latest = filteredData[filteredData.length - 1];
-          if (latest?.analysis) {
-            setLatestAnalysis(latest.analysis);
-            // 格式化時間：HHMM -> HH:MM
-            const formattedTime = latest.time.length === 4 
-              ? `${latest.time.slice(0, 2)}:${latest.time.slice(2)}` 
-              : latest.time;
-            setLatestTime(`${latest.date} ${formattedTime}`);
-          } else {
-            setLatestAnalysis(null);
-            setLatestTime('');
-            console.log('⚠️ 最新資料無分析結果');
-          }
-        } else {
-          console.log('⚠️ 無資料可載入');
-        }
-      } catch (error) {
-        console.error('❌ 載入分鐘資料失敗:', error);
-        if (error instanceof Error) {
-          console.error('錯誤詳情:', error.message);
-          console.error('錯誤堆疊:', error.stack);
-        }
-      } finally {
-        setIsLoading(false);
-      }
-    }
-    
-    loadMinuteData();
   }, []);
+
+  // 同一時間只跑一個讀取；執行中又被要求時，結束後再補跑一次，不會漏掉
+  const syncFromFirestore = useCallback(async (): Promise<void> => {
+    if (isSyncingRef.current) {
+      syncQueuedRef.current = true;
+      return;
+    }
+    isSyncingRef.current = true;
+    try {
+      do {
+        syncQueuedRef.current = false;
+        await loadSnapshot();
+      } while (syncQueuedRef.current);
+    } finally {
+      isSyncingRef.current = false;
+    }
+  }, [loadSnapshot]);
+
+  // 初始化：讀一次 Firestore
+  useEffect(() => {
+    void syncFromFirestore().finally(() => setIsLoading(false));
+  }, [syncFromFirestore]);
+
+  // WebSocket 重連或收盤被關閉後補讀 Firestore（斷線期間漏掉的 K 棒、最後一根收盤 K 棒）
+  const handledResyncCountRef = useRef(0);
+  useEffect(() => {
+    if (resyncCount === handledResyncCountRef.current) return;
+    handledResyncCountRef.current = resyncCount;
+    void syncFromFirestore();
+  }, [resyncCount, syncFromFirestore]);
+
+  // 盤別／交易日換日時重新讀取（08:30 日盤換日、08:45 切日盤、14:51 切夜盤…），取代過去每分鐘輪詢
+  useEffect(() => {
+    if (isLoading) return;
+
+    const timer = setInterval(() => {
+      if (getSessionSyncKey() !== loadedSyncKeyRef.current) {
+        void syncFromFirestore();
+      }
+    }, SYNC_CHECK_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [isLoading, syncFromFirestore]);
+
+  // 每秒收到的即時 K 棒：覆蓋「目前分鐘」與「上一分鐘」，走勢圖只有最後一根在變
+  useEffect(() => {
+    if (!latestRealtimeBar || isLoading) return;
+    setAllMinuteData((prev) => applyRealtimeBars(prev, latestRealtimeBar));
+  }, [latestRealtimeBar, isLoading]);
 
   // 讀取每日分析報告（僅首次載入，之後由使用者點擊更新圖示手動觸發）
   const loadDailyReport = useCallback(async () => {
@@ -486,295 +252,30 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
     loadDailyReport();
   }, [loadDailyReport]);
 
-  const isUpdatingRef = useRef(false);
+  // 以下全部由 allMinuteData 與目前盤別推導，不另外存狀態
+  const currentReferencePrice = marketType === 'regular' ? dayReferencePrice : nightReferencePrice;
 
-  // 定時器只建立一次，更新函式透過這個 ref 讀取最新狀態，避免閉包拿到過期的值
-  const liveStateRef = useRef({
-    wsConnected,
-    isMarketTypeManuallySelected,
-    marketType,
-    dayReferencePrice,
-    nightReferencePrice
-  });
-  useEffect(() => {
-    liveStateRef.current = {
-      wsConnected,
-      isMarketTypeManuallySelected,
-      marketType,
-      dayReferencePrice,
-      nightReferencePrice
-    };
-  });
+  const minuteData = useMemo(
+    () => allMinuteData.filter((bar) => bar.market_type === marketType),
+    [allMinuteData, marketType]
+  );
+  const chartData = useMemo(
+    () => toChartPoints(minuteData, marketType === 'regular'),
+    [minuteData, marketType]
+  );
+  const quote = useMemo(
+    () => generateQuoteFromMinuteData(minuteData, currentReferencePrice),
+    [minuteData, currentReferencePrice]
+  );
+  const latestBar = minuteData[minuteData.length - 1];
+  const latestAnalysis = latestBar?.analysis ?? null;
+  // 目前顯示的盤別是否就是當前時段（即時報價只對當前時段有意義）
+  const isCurrentSession = marketType === getDefaultMarketType();
 
-  const hasMinuteData = minuteData.length > 0;
-
-  // 定期更新分鐘級資料（每分鐘03秒更新一次）
-  useEffect(() => {
-    // 只在首次有資料時啟動定時器
-    if (!hasMinuteData) return;
-
-    // 計算下一次更新時間（每分鐘的03秒）
-    function getNextUpdateDelay() {
-      const now = new Date();
-      const currentSeconds = now.getSeconds();
-      const currentMs = now.getMilliseconds();
-      
-      // 如果當前秒數小於3秒，等到03秒
-      if (currentSeconds < 3) {
-        return (3 - currentSeconds) * 1000 - currentMs;
-      }
-      // 否則等到下一分鐘的03秒
-      return (63 - currentSeconds) * 1000 - currentMs;
-    }
-
-    // 更新資料函數（僅更新當前交易時段）
-    async function updateData() {
-      // 防止重複執行
-      if (isUpdatingRef.current) {
-        return;
-      }
-      
-      isUpdatingRef.current = true;
-      
-      // 檢查是否在交易時段內
-      // 條件：如果 websocket 連線正常且沒有手動選擇盤別且不在交易時段，則跳過（有即時資料不需要更新歷史）
-      // 否則：無論是斷線降級或手動選擇，都應該更新
-      const gateState = liveStateRef.current;
-      if (gateState.wsConnected && !gateState.isMarketTypeManuallySelected && !isInTradingHours()) {
-        isUpdatingRef.current = false;
-        return;
-      }
-
-      try {
-        // 判斷當前應該是什麼時段
-        const currentSessionType = getDefaultMarketType();
-        
-        const currentData = allMinuteDataRef.current;
-        const currentSessionBars = currentData.filter(bar => bar.market_type === currentSessionType);
-        const collectionDate = currentSessionType === 'regular' ? getDaySessionCollectionDate() : getNightSessionCollectionDate();
-        const sessionKey = `${currentSessionType}_${collectionDate}`;
-        const cursor = getLatestBarTimestamp(currentSessionBars);
-
-        let mergedData: MinuteBar[];
-        let sessionData: MinuteBar[];
-
-        if (loadedSessionKeysRef.current[currentSessionType] === sessionKey && cursor) {
-          // 同一個集合：只讀游標之後的新資料（約 1-2 筆）再合併，不重讀整個集合
-          const newBars = await getMinuteDataAfter('MXF', collectionDate, cursor, currentSessionType);
-          mergedData = mergeMinuteBars(currentData, newBars);
-          sessionData = mergedData.filter(bar => bar.market_type === currentSessionType);
-        } else {
-          // 首次載入該盤別、尚無資料或換日／換集合：整批重讀該盤別，之後再改走增量
-          sessionData = currentSessionType === 'regular'
-            ? await getTodayDaySession('MXF')
-            : await getTodayNightSession('MXF');
-
-          // 合併資料：保留其他時段的資料，更新當前時段的資料
-          const otherSessionData = currentData.filter(bar => bar.market_type !== currentSessionType);
-          mergedData = currentSessionType === 'regular'
-            ? [...sessionData, ...otherSessionData]  // 日盤在前
-            : [...otherSessionData, ...sessionData]; // 夜盤在後
-
-          if (sessionData.length > 0) {
-            loadedSessionKeysRef.current[currentSessionType] = sessionKey;
-          }
-        }
-
-        if (sessionData.length > 0) {
-          allMinuteDataRef.current = mergedData;
-          setAllMinuteData(mergedData);
-
-          // 請求期間使用者可能已切換盤別，這裡重新讀取最新狀態
-          const { isMarketTypeManuallySelected, marketType, dayReferencePrice, nightReferencePrice } = liveStateRef.current;
-
-          const preferredMarketType = isMarketTypeManuallySelected
-            ? marketType
-            : currentSessionType;
-          const resolvedMarketType = resolveMarketType(mergedData, preferredMarketType);
-
-          const filteredData = mergedData.filter(bar => bar.market_type === resolvedMarketType);
-          
-          if (!isMarketTypeManuallySelected) {
-            setMarketType(resolvedMarketType);
-          }
-
-          setMinuteData(filteredData);
-
-          // 更新當前顯示的圖表資料（向後兼容）
-          const chartPoints: MinuteChartPoint[] = filteredData.map(bar => ({
-            time: bar.time,
-            avg_price: bar.avg_price,
-            high: bar.high,
-            low: bar.low,
-            volume: bar.volume,
-            buy_volume: bar.buy_volume,
-            sell_volume: bar.sell_volume
-          }));
-          setChartData(chartPoints);
-
-          // 更新日盤和夜盤的圖表資料
-          const dayData = mergedData.filter(bar => bar.market_type === 'regular');
-          const nightData = mergedData.filter(bar => bar.market_type === 'after_hours');
-
-          const dayChartPoints: MinuteChartPoint[] = dayData.map(bar => ({
-            time: bar.time,
-            avg_price: bar.avg_price,
-            high: bar.high,
-            low: bar.low,
-            volume: bar.volume,
-            buy_volume: bar.buy_volume,
-            sell_volume: bar.sell_volume,
-            taiex: bar.analysis?.basis != null ? bar.avg_price - bar.analysis.basis : undefined
-          }));
-          setDayChartData(dayChartPoints);
-
-          const nightChartPoints: MinuteChartPoint[] = nightData.map(bar => ({
-            time: bar.time,
-            avg_price: bar.avg_price,
-            high: bar.high,
-            low: bar.low,
-            volume: bar.volume,
-            buy_volume: bar.buy_volume,
-            sell_volume: bar.sell_volume
-          }));
-          setNightChartData(nightChartPoints);
-          
-          // 使用對應的參考價
-          const currentRefPrice = resolvedMarketType === 'regular' ? dayReferencePrice : nightReferencePrice;
-          
-          // 更新報價資訊（依目前盤面，使用參考價）
-          const quoteData = generateQuoteFromMinuteData(filteredData, currentRefPrice ?? 0);
-          setQuote(quoteData);
-
-          const latest = filteredData[filteredData.length - 1];
-          if (latest.analysis) {
-            setLatestAnalysis(latest.analysis);
-            // 格式化時間：HHMM -> HH:MM
-            const formattedTime = latest.time.length === 4 
-              ? `${latest.time.slice(0, 2)}:${latest.time.slice(2)}` 
-              : latest.time;
-            setLatestTime(`${latest.date} ${formattedTime}`);
-          } else {
-            setLatestAnalysis(null);
-            setLatestTime('');
-          }
-          
-          // console.log('✅ 資料已更新:', latest.time);
-        }
-      } catch (error) {
-        console.error('更新資料失敗:', error);
-      } finally {
-        isUpdatingRef.current = false;
-      }
-    }
-
-    // 每輪結束後重新計算下一個 03 秒，避免固定間隔的 setInterval 隨時間漂移
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    let cancelled = false;
-
-    const scheduleNext = () => {
-      timeoutId = setTimeout(async () => {
-        await updateData();
-        if (!cancelled) scheduleNext();
-      }, getNextUpdateDelay());
-    };
-    scheduleNext();
-
-    return () => {
-      cancelled = true;
-      if (timeoutId) clearTimeout(timeoutId);
-    };
-  }, [hasMinuteData]);
-
-  // 監聽 WebSocket 重連，自動切回當前時段
-  useEffect(() => {
-    // 只在 WebSocket 連線且用戶未手動選擇盤別時，自動切回當前時段
-    if (wsConnected && !isMarketTypeManuallySelected) {
-      const currentSessionType = getDefaultMarketType();
-      
-      if (marketType !== currentSessionType) {
-        setMarketType(currentSessionType);
-        
-        // 更新顯示資料
-        const filteredData = allMinuteData.filter(bar => bar.market_type === currentSessionType);
-        if (filteredData.length > 0) {
-          setMinuteData(filteredData);
-          
-          // 更新圖表資料
-          const chartPoints: MinuteChartPoint[] = filteredData.map(bar => ({
-            time: bar.time,
-            avg_price: bar.avg_price,
-            high: bar.high,
-            low: bar.low,
-            volume: bar.volume,
-            buy_volume: bar.buy_volume,
-            sell_volume: bar.sell_volume,
-            taiex: bar.analysis?.basis != null && currentSessionType === 'regular' ? bar.avg_price - bar.analysis.basis : undefined
-          }));
-          setChartData(chartPoints);
-          
-          // 更新報價和分析
-          const refPrice = currentSessionType === 'regular' ? dayReferencePrice : nightReferencePrice;
-          if (refPrice) {
-            const quoteData = generateQuoteFromMinuteData(filteredData, refPrice);
-            setQuote(quoteData);
-          }
-          
-          const latest = filteredData[filteredData.length - 1];
-          if (latest?.analysis) {
-            setLatestAnalysis(latest.analysis);
-            const formattedTime = latest.time.length === 4 
-              ? `${latest.time.slice(0, 2)}:${latest.time.slice(2)}` 
-              : latest.time;
-            setLatestTime(`${latest.date} ${formattedTime}`);
-          }
-        }
-      }
-    }
-  }, [wsConnected, isMarketTypeManuallySelected]);
-
-  // 切換市場類型（日盤/夜盤）
-  const handleMarketTypeChange = async (newMarketType: 'regular' | 'after_hours') => {
-    setIsMarketTypeManuallySelected(true);
+  // 切換市場類型（日盤/夜盤）：手動選擇後不再自動切換盤面
+  const handleMarketTypeChange = (newMarketType: MarketType) => {
+    isManualRef.current = true;
     setMarketType(newMarketType);
-    
-    // 過濾對應的資料
-    const filteredData = allMinuteData.filter(bar => bar.market_type === newMarketType);
-    setMinuteData(filteredData);
-    
-    // 更新圖表資料
-    const chartPoints: MinuteChartPoint[] = filteredData.map(bar => ({
-      time: bar.time,
-      avg_price: bar.avg_price,
-      high: bar.high,
-      low: bar.low,
-      volume: bar.volume,
-      buy_volume: bar.buy_volume,
-      sell_volume: bar.sell_volume,
-      taiex: bar.analysis?.basis != null && newMarketType === 'regular' ? bar.avg_price - bar.analysis.basis : undefined
-    }));
-    setChartData(chartPoints);
-    
-    // 使用對應的參考價格（不重新計算）
-    const refPrice = newMarketType === 'regular' ? dayReferencePrice : nightReferencePrice;
-    
-    // 更新報價資訊
-    const quoteData = generateQuoteFromMinuteData(filteredData, refPrice!);
-    setQuote(quoteData);
-    
-    // 更新分析結果
-    const latest = filteredData[filteredData.length - 1];
-    if (latest?.analysis) {
-      setLatestAnalysis(latest.analysis);
-      // 格式化時間：HHMM -> HH:MM
-      const formattedTime = latest.time.length === 4 
-        ? `${latest.time.slice(0, 2)}:${latest.time.slice(2)}` 
-        : latest.time;
-      setLatestTime(`${latest.date} ${formattedTime}`);
-    } else {
-      setLatestAnalysis(null);
-      setLatestTime('');
-    }
   };
 
   return (
@@ -788,7 +289,7 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
                 期貨資訊分析
               </h1>
               <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                台指期分鐘級走勢與多空分析
+                台指期即時走勢與多空分析
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -839,17 +340,17 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
               </button>
             </div>
 
-            {/* 台指期分鐘級走勢 */}
+            {/* 台指期即時走勢 */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               {/* 左側：報價卡片 */}
               <div className="lg:col-span-1">
                 <QuoteCard 
                   quote={quote} 
-                  realtimePrice={marketType === getDefaultMarketType() && wsConnected ? realtimePrice : null}
+                  realtimePrice={isCurrentSession && wsConnected ? realtimePrice : null}
                   referencePrice={currentReferencePrice}
                   analysis={latestAnalysis}
                   isConnected={wsConnected}
-                  isCurrentSession={marketType === getDefaultMarketType()}
+                  isCurrentSession={isCurrentSession}
                 />
               </div>
 
@@ -857,11 +358,8 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
               <div className="lg:col-span-2">
                 <MinuteChart 
                   data={chartData}
-                  dayData={dayChartData}
-                  nightData={nightChartData}
-                  title="台指期分鐘級走勢"
+                  title="台指期即時走勢"
                   marketType={marketType}
-                  latestAnalysis={latestAnalysis}
                   isLoading={isLoading}
                   referencePrice={currentReferencePrice}
                 />

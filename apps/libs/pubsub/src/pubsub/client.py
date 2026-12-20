@@ -6,6 +6,7 @@ import os
 import json
 import threading
 import time
+from datetime import timedelta
 from typing import Callable, Optional
 from google.cloud import pubsub_v1
 from google.cloud.pubsub_v1.publisher import Client as PublisherClient
@@ -361,18 +362,28 @@ class PubSubPublisher:
 class PubSubSubscriber:
     """Pub/Sub 訂閱者輔助類別"""
     
-    def __init__(self, project_id: str, subscription_id: str, topic_id: Optional[str] = None):
+    def __init__(
+        self,
+        project_id: str,
+        subscription_id: str,
+        topic_id: Optional[str] = None,
+        message_retention_seconds: Optional[int] = None,
+    ):
         """
         初始化訂閱者
-        
+
         Args:
             project_id: GCP 專案 ID
             subscription_id: 訂閱 ID
             topic_id: Topic ID（可選，用於自動創建訂閱）
+            message_retention_seconds: 自動創建訂閱時，未確認訊息的保留秒數（最少 600）；
+                None 表示使用 Pub/Sub 預設值（7 天）。即時報價這類過期就沒用的資料建議設成 600，
+                訂閱端重啟後只會收到最近 10 分鐘的訊息。已存在的訂閱不會被修改。
         """
         self.project_id = project_id
         self.subscription_id = subscription_id
         self.topic_id = topic_id
+        self.message_retention_seconds = message_retention_seconds
         self.subscriber = pubsub_v1.SubscriberClient()
         self.subscription_path = self.subscriber.subscription_path(
             project_id, subscription_id
@@ -419,13 +430,15 @@ class PubSubSubscriber:
             raise
         
         # 建立訂閱
+        request: dict[str, object] = {
+            "name": self.subscription_path,
+            "topic": topic_path,
+        }
+        if self.message_retention_seconds is not None:
+            request["message_retention_duration"] = timedelta(seconds=self.message_retention_seconds)
+
         try:
-            subscription = self.subscriber.create_subscription(
-                request={
-                    "name": self.subscription_path,
-                    "topic": topic_path
-                }
-            )
+            subscription = self.subscriber.create_subscription(request=request)
             print(f"✅ 訂閱建立成功: {subscription.name}")
             return subscription.name
         except AlreadyExists:

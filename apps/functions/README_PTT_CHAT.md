@@ -4,7 +4,7 @@
 
 每分鐘由 Cloud Scheduler 觸發 `crawl_ptt_chat`：
 1. 抓取 PTT Stock 板當天的「盤中閒聊」「盤後閒聊」文章推文
-2. 用推文指紋（fingerprint）當增量游標，只寫入新增的部分
+2. 用 PTT 網頁版「推文自動更新」的 poll 網址當增量游標（不受文章頁 10 分鐘快取影響），只寫入新增的部分
 3. 寫入 Firestore `pttThreads` / `pttPosts`
 
 前端在網頁右下角提供彈窗顯示，並記錄使用者捲動到的已讀位置。
@@ -36,10 +36,11 @@ web/app/
 
 ```
 pttThreads/{session}
-  { date: string, article_url: string, last_fingerprint: string | null, updated_at }
+  { date: string, article_url: string, last_fingerprint: string | null, poll_url: string | null, part: number, updated_at }
 
-pttPosts/{date}_{session}
-  { posts: [ { userid, content, push_tag, time }, ... ], updated_at }
+pttPosts/{date}_{session}          # 第 1 片
+pttPosts/{date}_{session}_p{n}     # 第 n 片（n >= 2）
+  { posts: [ { userid, content, push_tag, time }, ... ], is_full?: boolean, updated_at }
 
 users/{uid}/setting/pttReadState
   {
@@ -60,9 +61,14 @@ users/{uid}/setting/pttReadState
   視窗大小（`width`/`height`）也存在同一份文件；寫入時用 dot-notation（例如
   `intraday.last_read_index`）做局部更新，彼此不會互相覆蓋，捲動位置與拖曳調整視窗大小都是
   「停止操作 10 秒後才寫入」的 debounce
-- `pttPosts` 才是實際聊天內容，依日期各自保留歷史，整篇文章的推文存在同一個文件的
-  `posts` 陣列（用 `ArrayUnion` 附加），沒有分片機制，超過 Firestore 單一文件 1 MiB
-  上限時後續推文會寫入失敗
+- `pttPosts` 才是實際聊天內容，依日期各自保留歷史，推文存在 `posts` 陣列（用 `ArrayUnion` 附加）
+- Firestore 單一文件上限 1 MiB（實測每則推文平均約 90 bytes），所以 `pttPosts` 會**分片**：
+  每片最多 `MAX_POSTS_PER_PART`（8000）則（約 720 KB；只以則數控制，平均每則超過約 131 bytes 才會超過文件上限）；
+  寫入前會排除分片已有與本批次重複的推文（`ArrayUnion` 會忽略它們），讓分片確實寫滿。
+  寫滿或換片時在該片標記 `is_full: true`；`pttThreads.part` 記錄目前寫到第幾片
+- 前端逐片以單一文件訂閱（看到 `is_full` 才接著訂閱下一片），依序串接成同一個陣列，
+  `last_read_index` 沿用串接後的絕對索引；已寫滿的分片不再變動，每分鐘只會推送最新那一片
+- 前端為避免一次渲染上萬則造成卡頓，預設只渲染最新 1200 則，捲到頂會自動往前多渲染 1200 則；已讀位置在渲染範圍之外時，以該位置為中心重設範圍，捲到底再自動往後多渲染 1200 則
 
 ## 爬蟲流程（每分鐘執行一次）
 
@@ -70,15 +76,30 @@ users/{uid}/setting/pttReadState
 2. 沒有（或 `date` 是前一天殘留的舊資料）就去板面 index (`bbs/Stock/index.html`) 找當天對應文章：
    從最新頁開始找，找不到就往前翻頁（較舊），最多翻到 4 頁（最新頁 + 3 頁），還是找不到就結束本次；
    找到後連同 `date` 一起覆蓋寫入 `pttThreads/{session}`，`last_fingerprint` 歸零
-3. 抓文章頁推文，用 `last_fingerprint` 找出新增的部分
-   （指紋在畫面上找不到代表被 PTT 隱藏吃掉了，視為全部新增，記警告 log）
-4. 用 `ArrayUnion` 寫入 `pttPosts.posts`，並更新 `pttThreads.last_fingerprint`
+3. 有 `pttThreads.poll_url` 就**只打一次 poll**（不抓文章頁、不經過 longpoll、不等待）：
+   回傳游標之後的新推文與下一個 `poll_url`，沒有新推文就直接結束，等下一分鐘再觸發
+4. 沒有 `poll_url` 或 poll 失效（`success: false`、請求失敗）時，改抓文章頁重建游標：
+   - 文章頁在 PTT 端快取最長 10 分鐘，只當作游標起點；頁面 `#article-polling` 的 `data-pollurl` 即快照結尾位置的 poll 網址
+   - 立刻 poll 一次補上快照之後的推文；補抓失敗就不保留 `poll_url`，下一分鐘重新抓文章頁
+   - 用 `last_fingerprint` 找出快照中新增的部分
+     （指紋在畫面上找不到代表游標失效，視為全部新增並記警告 log；
+     這時會先比對所有分片已存在的推文，只寫入尚未存在的，避免舊推文被重複寫進新分片尾端）
+5. 用 `ArrayUnion` 依序填入 `pttPosts` 分片（寫滿換下一片並標記 `is_full`），
+   寫入成功後才更新 `pttThreads` 的 `last_fingerprint`、`poll_url` 與 `part`
+
+### poll 機制說明
+
+網頁版按下「推文自動更新」後，瀏覽器是先 longpoll（`/v1/longpoll?id=..`，等有新推文才回應）拿到 `size`/`sig`，
+再打 `data-pollurl` 加上 `&size=..&size-sig=..`。PTT 伺服器只用 `size` 驗簽，不影響回傳內容，
+所以爬蟲直接把網址內已簽章的 `offset`/`offset-sig` 當成 `size`/`size-sig`，一次請求就取回該位置之後的所有推文，
+不必等 longpoll。回應格式：`{"contentHtml": "<div class=\"push\">...", "pollUrl": "...", "success": true}`。
+同一位置的 poll 結果 PTT 端會快取 1 分鐘，最壞情況延遲約 1 分鐘。這屬於 PTT 前端的實作細節，若日後失效會自動退回抓文章頁。
 
 ## 已知限制
 
 - PTT 網頁版推文數過多時會隱藏中段內容（畫面上會出現「檔案過大！部分文章無法顯示」），
   爬蟲已排除這個提示區塊，但代表無法保證 100% 完整抓到，極端爆量時段中間可能會漏接
-- `pttPosts` 沒有分片，單一文件頂到 Firestore 1 MiB 上限後，當天該 session 就不會再有新推文寫入
+- 沒有 `is_full` 欄位的舊分片，前端不會讀取其下一片（舊資料不回補）
 - 沒有國定假日日曆，國定假日當天仍會被當成平日去嘗試解析盤中/盤後閒聊文章
 - 板面翻頁最多找 4 頁（`MAX_INDEX_PAGES_TO_SEARCH`），文章若在被爬蟲鎖定前就洗出這個範圍
   （板面流量極大、文章遲遲沒發文），仍然會找不到並持續跳過
@@ -132,7 +153,7 @@ gcloud scheduler jobs create http ptt-chat-job \
 沒有用 `1-5` 排除週末——PTT 板面本身沒有交易日限制，`resolve_current_session`/
 `resolve_session_date` 已經處理假日延續盤後閒聊的邏輯，排程本身不需要跳過假日。
 
-也需要把 [firestore.rules](../../firestore.rules) 裡新增的 `pttThreads` / `pttPosts` /
+也需要把 [firestore.rules](../../firestore.rules) 裡新增的 `pttPosts`（僅限最近 5 天，`pttThreads` 前端不可讀）/
 `users/{uid}/setting/pttReadState`（文件名寫死，不開放同路徑下其他文件）規則部署到專案，
 在 GitHub Actions 手動觸發
 [.github/workflows/deploy-firebase-rules.yml](../../.github/workflows/deploy-firebase-rules.yml) 即可。

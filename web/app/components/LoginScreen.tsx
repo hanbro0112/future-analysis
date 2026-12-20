@@ -22,7 +22,7 @@ interface FeatureColors {
 const FEATURES: (Feature & { colors: FeatureColors })[] = [
   {
     title: '即時報價',
-    description: '台指期分鐘級走勢即時更新',
+    description: '台指期走勢每秒更新',
     icon: (
       <path d="M3 12h4l2 6 4-14 2 8h6" />
     ),

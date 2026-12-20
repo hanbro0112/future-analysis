@@ -1,7 +1,7 @@
 """
 測試聚合器對遲到（亂序）tick 的處理：
 
-- 分鐘 / 秒級明細的 finalize 時機不變
+- 分鐘的 finalize 時機不變
 - 遲到的 tick 更新保留在記憶體的舊 bar，並標記為 dirty
 - dirty bar 定期補寫（只補寫已經過保留時間的），收盤時全部補寫
 """
@@ -15,7 +15,7 @@ sys.path.insert(0, str(src_path))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import price_analyzer
-from price_analyzer.minute_aggregator import MinuteAggregator, MinuteBar, SecondBar
+from price_analyzer.minute_aggregator import MinuteAggregator, MinuteBar
 from price_analyzer.strategy import TickData
 
 NOW_PATH = "price_analyzer.minute_aggregator.now_taipei"
@@ -54,20 +54,16 @@ def make_tick(
 
 
 class Recorder:
-    """收集聚合器四種回調的輸出"""
+    """收集聚合器兩種回調的輸出"""
 
     def __init__(self) -> None:
         self.minutes: list[MinuteBar] = []
-        self.seconds: list[SecondBar] = []
         self.minute_updates: list[MinuteBar] = []
-        self.second_updates: list[SecondBar] = []
 
     def make_aggregator(self, **kwargs: float) -> MinuteAggregator:
         return MinuteAggregator(
             on_minute_complete=self.minutes.append,
-            on_second_data_complete=self.seconds.append,
             on_minute_update=self.minute_updates.append,
-            on_second_data_update=self.second_updates.append,
             **kwargs,
         )
 
@@ -213,52 +209,6 @@ def test_flush_all_rewrites_every_dirty_bar_regardless_of_hold(monkeypatch) -> N
     assert [bar.time for bar in recorder.minutes] == ["0900", "0901", "0902"]  # 補寫的不重複算 complete
 
 
-def test_late_tick_updates_finalized_second_data(monkeypatch) -> None:
-    """秒級明細也能被遲到 tick 補進正確的那一秒，補寫時重新前向填充"""
-    recorder = Recorder()
-    aggregator = recorder.make_aggregator(dirty_hold_minutes=0)
-    clock = {"now": BASE}
-    monkeypatch.setattr(NOW_PATH, lambda: clock["now"])
-    aggregator.add_tick(make_tick(BASE + timedelta(seconds=10), price=100, volume=2))
-
-    clock["now"] = BASE + timedelta(minutes=1)
-    aggregator.finalize_seconds_if_needed()
-    assert recorder.seconds[0].prices["20"] == {"price": 100.0}  # 原本是前向填充
-
-    aggregator.add_tick(make_tick(BASE + timedelta(seconds=20), price=105, volume=3))  # 遲到
-    clock["now"] = BASE + timedelta(minutes=10)
-    aggregator.flush_dirty_if_needed()
-
-    assert len(recorder.second_updates) == 1
-    prices = recorder.second_updates[0].prices
-    assert prices["10"] == {"price": 100.0, "underlying_price": 99.0, "volume": 2}
-    assert prices["20"] == {"price": 105.0, "underlying_price": 104.0, "volume": 3}
-    assert prices["21"] == {"price": 105.0}  # 之後的秒改成沿用新的價格
-    assert "09" not in prices  # 第一筆 tick（:10）之前沒有價格可填
-
-
-def test_rewrite_keeps_carry_price_from_first_write(monkeypatch) -> None:
-    """補寫時第 0 秒的前向填充沿用第一次寫出時的上一分鐘價格"""
-    recorder = Recorder()
-    aggregator = recorder.make_aggregator(dirty_hold_minutes=0)
-    clock = {"now": BASE}
-    monkeypatch.setattr(NOW_PATH, lambda: clock["now"])
-    aggregator.add_tick(make_tick(BASE + timedelta(seconds=59), price=200))
-    clock["now"] = BASE + timedelta(minutes=1)
-    aggregator.finalize_seconds_if_needed()
-
-    aggregator.add_tick(make_tick(BASE + timedelta(minutes=1, seconds=5), price=201))
-    clock["now"] = BASE + timedelta(minutes=2)
-    aggregator.finalize_seconds_if_needed()
-    assert recorder.seconds[1].prices["00"] == {"price": 200.0}
-
-    aggregator.add_tick(make_tick(BASE + timedelta(minutes=1, seconds=30), price=202))  # 09:01 遲到
-    clock["now"] = BASE + timedelta(minutes=10)
-    aggregator.flush_dirty_if_needed()
-
-    assert recorder.second_updates[-1].prices["00"] == {"price": 200.0}
-
-
 def test_late_tick_without_retained_bar_is_discarded() -> None:
     """記憶體中沒有對應 bar 的遲到 tick（例如服務重啟）不建立新 bar，避免覆蓋已完整的文件"""
     recorder = Recorder()
@@ -288,7 +238,7 @@ def test_all_session_bars_are_retained_for_late_ticks() -> None:
 
 
 def test_run_maintenance_finalizes_flushes_and_rewrites(monkeypatch) -> None:
-    """定時器每秒呼叫 run_maintenance：秒級 finalize、逾時保險 flush、補寫 dirty 一次處理"""
+    """定時器每秒呼叫 run_maintenance：逾時保險 flush、補寫 dirty 一次處理"""
     recorder = Recorder()
     aggregator = recorder.make_aggregator(dirty_hold_minutes=0)
     clock = {"now": BASE + timedelta(seconds=30)}
@@ -299,14 +249,12 @@ def test_run_maintenance_finalizes_flushes_and_rewrites(monkeypatch) -> None:
     aggregator.run_maintenance(delay_minutes=1.5)
 
     assert [bar.time for bar in recorder.minutes] == ["0900"]
-    assert [bar.time for bar in recorder.seconds] == ["0900"]
 
     aggregator.add_tick(make_tick(BASE + timedelta(seconds=40), price=120))  # 自動 flush 後才到的遲到 tick
     clock["now"] = BASE + timedelta(minutes=5)
     aggregator.run_maintenance(delay_minutes=1.5)
 
     assert [bar.high for bar in recorder.minute_updates] == [Decimal("120")]
-    assert len(recorder.second_updates) == 1
 
 
 # ========== Firestore 補寫回調 ==========
@@ -320,7 +268,7 @@ class FakeWriter:
         self.calls.append(kwargs)
 
 
-def test_on_minute_update_merges_without_analysis_or_created_at() -> None:
+def test_on_minute_update_merges_only_that_bar_without_analysis_or_created_at() -> None:
     writer = FakeWriter()
     bar = MinuteBar(
         code="MXFF6", timestamp=BASE, date="2026-07-27", time="0900", market_type="regular",
@@ -331,21 +279,9 @@ def test_on_minute_update_merges_without_analysis_or_created_at() -> None:
 
     call = writer.calls[0]
     assert call["collection"] == "market/MXF/20260727"
-    assert call["document_id"] == "0900"
+    assert call["document_id"] == "D00"  # 09:00 屬於日盤第一份小時文件
     assert call["merge"] is True
     assert call["set_created_at"] is False
-    assert "analysis" not in call["data"]
-    assert call["data"]["high"] == 120.0
-
-
-def test_on_second_data_update_merges_without_resetting_created_at() -> None:
-    writer = FakeWriter()
-    bar = SecondBar(code="MXFF6", date="20260727", time="0900", prices={"00": {"price": 100.0}})
-
-    price_analyzer.on_second_data_update(bar, writer)
-
-    call = writer.calls[0]
-    assert call["collection"] == "market/MXF/20260727_tick"
-    assert call["document_id"] == "0900"
-    assert (call["merge"], call["set_created_at"]) == (True, False)
-    assert call["data"] == {"00": {"price": 100.0}}
+    assert list(call["data"]["bars"]) == ["0900"]
+    assert "analysis" not in call["data"]["bars"]["0900"]
+    assert call["data"]["bars"]["0900"]["high"] == 120.0

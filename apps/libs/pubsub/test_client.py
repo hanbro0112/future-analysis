@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -471,3 +472,50 @@ def test_ack_error_in_failure_path_does_not_raise(
     message_callback(message)  # 不可拋出，否則 Pub/Sub 的 callback 執行緒會噴例外
 
     assert "ack 時發生錯誤" in capsys.readouterr().out
+
+
+# ========== 自動建立訂閱 ==========
+
+
+def capture_create_subscription_request(
+    monkeypatch: pytest.MonkeyPatch, **subscriber_kwargs: int
+) -> dict:
+    """攔截自動建立訂閱時送出的 request，不連線 GCP"""
+    captured: dict = {}
+
+    class FakeSubscriberClient:
+        def subscription_path(self, project_id: str, subscription_id: str) -> str:
+            return f"projects/{project_id}/subscriptions/{subscription_id}"
+
+        def create_subscription(self, request: dict) -> object:
+            captured.update(request)
+            return type("Subscription", (), {"name": request["name"]})()
+
+        def close(self) -> None:
+            pass
+
+    class FakePublisher:
+        def __init__(self, project_id: str) -> None:
+            pass
+
+        def ensure_topic_exists(self, topic_id: str) -> str:
+            return f"projects/p/topics/{topic_id}"
+
+    monkeypatch.setattr(client.pubsub_v1, "SubscriberClient", FakeSubscriberClient)
+    monkeypatch.setattr(client, "PubSubPublisher", FakePublisher)
+
+    PubSubSubscriber(project_id="p", subscription_id="s", topic_id="t", **subscriber_kwargs).create_subscription()
+    return captured
+
+
+def test_create_subscription_sets_message_retention_when_requested(monkeypatch: pytest.MonkeyPatch) -> None:
+    request = capture_create_subscription_request(monkeypatch, message_retention_seconds=600)
+
+    assert request["message_retention_duration"] == timedelta(seconds=600)
+    assert request["topic"] == "projects/p/topics/t"
+
+
+def test_create_subscription_keeps_default_retention_when_not_requested(monkeypatch: pytest.MonkeyPatch) -> None:
+    request = capture_create_subscription_request(monkeypatch)
+
+    assert "message_retention_duration" not in request

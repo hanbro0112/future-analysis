@@ -34,7 +34,13 @@ class FakeSubscriber:
     instances: list["FakeSubscriber"] = []
     error: Exception | None = None
 
-    def __init__(self, project_id: str, subscription_id: str, topic_id: str | None = None) -> None:
+    def __init__(
+        self,
+        project_id: str,
+        subscription_id: str,
+        topic_id: str | None = None,
+        message_retention_seconds: int | None = None,
+    ) -> None:
         self.started = threading.Event()
         self.closed = threading.Event()
         FakeSubscriber.instances.append(self)
@@ -97,8 +103,7 @@ def test_session_starts_when_window_opens_and_ends_with_clean_state(fakes: FakeW
 
         ws = FakeWebSocket()
         broadcaster.active_connections.add(ws)  # type: ignore[arg-type]
-        broadcaster.latest_prices["MXFF6"] = {"price": 21800.0, "underlying_price": 21790.0, "volume": 3}
-        broadcaster.second_volumes["MXFF6"] = 3
+        broadcaster.handle_message({"type": "bar", "code": "MXFF6", "ts": 1, "price": 21800.0})
 
         fakes.active = False  # 收盤
         await broadcaster.reconcile_session()
@@ -109,8 +114,9 @@ def test_session_starts_when_window_opens_and_ends_with_clean_state(fakes: FakeW
     assert broadcaster.session_running is False
     assert ws.close_code == price_broadcaster.WS_CLOSE_CODE_NOT_TRADING_HOURS
     assert broadcaster.active_connections == set()
-    assert broadcaster.latest_prices == {}
-    assert broadcaster.second_volumes == {}
+    assert broadcaster.latest_messages == {}
+    assert broadcaster._latest_ts == {}
+    assert broadcaster._outbox == {}
     assert broadcaster.subscriber is None
     assert FakeSubscriber.instances[0].closed.is_set()
 

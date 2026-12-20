@@ -120,6 +120,8 @@ PUBSUB_EMULATOR_HOST=localhost:8085
 ```bash
 GCP_PROJECT_ID=demo-project
 PUBSUB_SUBSCRIPTION_ID_ANALYZER=price-analyzer-subscription
+# 每秒發布即時 K 棒與分析的 topic（price-broadcaster 訂閱）
+PUBSUB_TOPIC_ID_REALTIME=price-realtime
 
 # Emulator 配置（開發環境）
 PUBSUB_EMULATOR_HOST=localhost:8085
@@ -130,16 +132,16 @@ FIRESTORE_EMULATOR_HOST=localhost:8080
 
 ```bash
 GCP_PROJECT_ID=demo-project
-PUBSUB_SUBSCRIPTION_ID_BROADCASTER=price-broadcaster-subscription
+PUBSUB_TOPIC_ID_REALTIME=price-realtime
+PUBSUB_SUBSCRIPTION_ID_BROADCASTER=price-realtime-broadcaster-subscription
 
 # Emulator 配置（開發環境）
 PUBSUB_EMULATOR_HOST=localhost:8085
 FIRESTORE_EMULATOR_HOST=localhost:8080
 ```
 
-> Price Analyzer 與 Price Broadcaster 訂閱同一個 Pub/Sub topic，但必須使用不同的 subscription id
-> （`PUBSUB_SUBSCRIPTION_ID_ANALYZER` / `PUBSUB_SUBSCRIPTION_ID_BROADCASTER`），
-> 否則本機同時啟動兩個服務時會互相競爭消費、各自漏收一半的 tick。
+> 資料流：`price-listener` → `price-updates` → `price-analyzer`（統計與分析）→ `price-realtime` → `price-broadcaster`（只轉發給前端）。
+> Broadcaster 目前單一 instance，使用固定的 subscription；日後水平擴張時每個 instance 需要各自的 subscription（同一個 subscription 會把訊息瓜分給多個 instance，每個前端連線只會收到一部分）。
 
 ## 開發
 
@@ -192,7 +194,7 @@ uv add package-name
 ### 時段生命週期（三個常駐服務共通）
 - 服務常駐運行，每分鐘依 [libs/trading-calendar](libs/trading-calendar/README.md) 判斷是否在啟用窗口（日盤／夜盤前 5 分鐘到收盤後緩衝，排除週末與國定假日）
 - 進入窗口才建立連線並開始工作；收盤後完整收尾（登出、flush、關閉訂閱、中斷連線）並回到待機，每個時段都是全新連線
-- 與部署環境無關：GCE（目前使用）與 Cloud Run（舊版）皆適用，不依賴平台層的啟停機制就能正確運作
+- 不依賴平台層的啟停機制就能正確運作
 
 ### Price Listener（價格監聽服務）
 - 從外部 API 接收即時 tick 資料
@@ -222,8 +224,7 @@ uv add package-name
 
 | 對象 | Workflow | 說明 |
 | --- | --- | --- |
-| 三個常駐服務（GCE，目前使用） | [deploy-apps-gce.yml](../.github/workflows/deploy-apps-gce.yml) | 一次建置三個 image 推送到 Artifact Registry，透過 IAP SSH 在單一 VM 上以 Docker Compose 重啟，設定見 [infra/gce/README.md](../infra/gce/README.md) |
-| 三個常駐服務（Cloud Run，舊版） | [deploy-apps.yml](../.github/workflows/deploy-apps.yml) | 歷史參考，可選擇單一服務部署 |
+| 三個常駐服務（GCE） | [deploy-apps-gce.yml](../.github/workflows/deploy-apps-gce.yml) | 一次建置三個 image 推送到 Artifact Registry，透過 IAP SSH 在單一 VM 上以 Docker Compose 重啟，設定見 [infra/gce/README.md](../infra/gce/README.md) |
 | Functions | [deploy-cron-job.yml](../.github/workflows/deploy-cron-job.yml) | 部署 `daily-report` / `chip-report` / `ptt-chat` 到 Cloud Functions |
 
 三個服務的 Dockerfile 都以 `apps/` 為 build context（`docker build -f apps/<service>/Dockerfile apps`），因為需要整個 uv workspace 與 lock 檔。GCE 上三個服務共用同一個 image tag，無法只部署其中一個；部署會重啟服務，建議避開交易時段（13:50–14:55 或休市日）。

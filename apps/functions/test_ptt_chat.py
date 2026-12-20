@@ -62,13 +62,19 @@ ARTICLE_HTML = """
 
 
 class FakeResponse:
-    def __init__(self, text: str, status_code: int = 200):
+    def __init__(self, text: str = "", status_code: int = 200, json_data: object = None):
         self.text = text
         self.status_code = status_code
+        self._json_data = json_data
 
     def raise_for_status(self):
         if self.status_code >= 400:
             raise requests.HTTPError(f"status {self.status_code}")
+
+    def json(self):
+        if self._json_data is None:
+            raise ValueError("no json")
+        return self._json_data
 
 
 class FakeDocSnapshot:
@@ -83,8 +89,9 @@ class FakeDocSnapshot:
 class FakeFirestoreWriter:
     """duck-typed 假 FirestoreWriter，不連線真的 Firestore"""
 
-    def __init__(self, thread_snapshot: FakeDocSnapshot):
+    def __init__(self, thread_snapshot: FakeDocSnapshot, posts_snapshots: dict[str, FakeDocSnapshot] | None = None):
         self._thread_snapshot = thread_snapshot
+        self._posts_snapshots = posts_snapshots or {}
         self.write_calls: list[dict] = []
 
     @property
@@ -92,16 +99,25 @@ class FakeFirestoreWriter:
         writer = self
 
         class _DocRef:
+            def __init__(self_inner, collection_name, doc_id):
+                self_inner._collection_name = collection_name
+                self_inner._doc_id = doc_id
+
             def get(self_inner):
+                if self_inner._collection_name == "pttPosts":
+                    return writer._posts_snapshots.get(self_inner._doc_id, FakeDocSnapshot(exists=False))
                 return writer._thread_snapshot
 
         class _Collection:
+            def __init__(self_inner, name):
+                self_inner._name = name
+
             def document(self_inner, doc_id):
-                return _DocRef()
+                return _DocRef(self_inner._name, doc_id)
 
         class _Db:
             def collection(self_inner, name):
-                return _Collection()
+                return _Collection(name)
 
         return _Db()
 
@@ -352,3 +368,438 @@ def test_run_writes_new_pushes_when_article_already_resolved(monkeypatch):
     assert thread_write["data"]["last_fingerprint"] == PttChatCrawler.compute_fingerprint(
         crawler.fetch_pushes(article_url)[-1]
     )
+
+
+def _make_pushes(count: int, prefix: str = "u") -> list[dict]:
+    return [
+        {"push_tag": "推", "userid": f"{prefix}{i}", "content": f"msg{i}", "time": "08/06 10:00"}
+        for i in range(count)
+    ]
+
+
+def _make_writer_with_posts(existing: dict[str, int]) -> FakeFirestoreWriter:
+    """existing: {pttPosts 文件 ID: 已有推文數}"""
+    return FakeFirestoreWriter(
+        FakeDocSnapshot(exists=False),
+        {doc_id: FakeDocSnapshot(exists=True, data={"posts": _make_pushes(n)}) for doc_id, n in existing.items()},
+    )
+
+
+def test_build_posts_doc_id_first_part_keeps_legacy_id():
+    assert ptt_chat.build_posts_doc_id("20260806_intraday", 1) == "20260806_intraday"
+    assert ptt_chat.build_posts_doc_id("20260806_intraday", 3) == "20260806_intraday_p3"
+
+
+def test_write_new_pushes_writes_to_first_part_when_not_full():
+    writer = _make_writer_with_posts({"20260806_intraday": 10})
+    crawler = PttChatCrawler(writer)
+    new_pushes = _make_pushes(5, prefix="n")
+
+    part = crawler.write_new_pushes("20260806_intraday", 1, new_pushes)
+
+    assert part == 1
+    assert [c["document_id"] for c in writer.write_calls] == ["20260806_intraday"]
+    assert writer.write_calls[0]["data"] == {"posts": firestore.ArrayUnion(new_pushes)}
+
+
+def test_write_new_pushes_splits_and_marks_full_part():
+    """第 1 片只剩 3 則空位時，前 3 則寫第 1 片並標記 is_full，其餘寫第 2 片"""
+    writer = _make_writer_with_posts({"20260806_intraday": ptt_chat.MAX_POSTS_PER_PART - 3})
+    crawler = PttChatCrawler(writer)
+    new_pushes = _make_pushes(10, prefix="n")
+
+    part = crawler.write_new_pushes("20260806_intraday", 1, new_pushes)
+
+    assert part == 2
+    assert [c["document_id"] for c in writer.write_calls] == ["20260806_intraday", "20260806_intraday_p2"]
+    assert writer.write_calls[0]["data"] == {"posts": firestore.ArrayUnion(new_pushes[:3]), "is_full": True}
+    assert writer.write_calls[1]["data"] == {"posts": firestore.ArrayUnion(new_pushes[3:])}
+
+
+def test_write_new_pushes_marks_full_when_filled_exactly():
+    writer = _make_writer_with_posts({"20260806_intraday": ptt_chat.MAX_POSTS_PER_PART - 2})
+    crawler = PttChatCrawler(writer)
+
+    part = crawler.write_new_pushes("20260806_intraday", 1, _make_pushes(2, prefix="n"))
+
+    assert part == 1
+    assert writer.write_calls[0]["data"]["is_full"] is True
+
+
+def test_write_new_pushes_fills_part_exactly_despite_duplicates():
+    """ArrayUnion 會忽略重複元素，重複的推文不能佔用容量，否則分片寫不滿就換片"""
+    writer = _make_writer_with_posts({"20260806_intraday": ptt_chat.MAX_POSTS_PER_PART - 3})
+    crawler = PttChatCrawler(writer)
+    already_stored = _make_pushes(1)
+    fresh = _make_pushes(4, prefix="n")
+    new_pushes = already_stored + [fresh[0], fresh[0], fresh[1], fresh[2], fresh[3]]
+
+    part = crawler.write_new_pushes("20260806_intraday", 1, new_pushes)
+
+    assert part == 2
+    assert writer.write_calls[0]["data"]["posts"] == firestore.ArrayUnion(fresh[:3])
+    assert writer.write_calls[1]["data"]["posts"] == firestore.ArrayUnion(fresh[3:])
+
+
+def test_write_new_pushes_skips_part_marked_full():
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(exists=False),
+        {"20260806_intraday": FakeDocSnapshot(exists=True, data={"posts": _make_pushes(3), "is_full": True})},
+    )
+    crawler = PttChatCrawler(writer)
+
+    part = crawler.write_new_pushes("20260806_intraday", 1, _make_pushes(1, prefix="n"))
+
+    assert part == 2
+    assert [c["document_id"] for c in writer.write_calls] == ["20260806_intraday_p2"]
+
+
+def test_write_new_pushes_marks_unflagged_full_doc_then_writes_next_part():
+    """分片已達上限但沒有標記時，先補上 is_full 再寫下一片"""
+    writer = _make_writer_with_posts({"20260806_intraday": ptt_chat.MAX_POSTS_PER_PART})
+    crawler = PttChatCrawler(writer)
+
+    part = crawler.write_new_pushes("20260806_intraday", 1, _make_pushes(1, prefix="n"))
+
+    assert part == 2
+    assert writer.write_calls[0]["document_id"] == "20260806_intraday"
+    assert writer.write_calls[0]["data"] == {"is_full": True}
+    assert writer.write_calls[1]["document_id"] == "20260806_intraday_p2"
+
+
+def test_run_records_part_in_thread_and_resumes_from_it(monkeypatch):
+    article_url = "https://www.ptt.cc/bbs/Stock/M.1785976206.A.458.html"
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(
+            exists=True,
+            data={"date": "20260806", "article_url": article_url, "last_fingerprint": None, "part": 2},
+        ),
+        {"20260806_intraday_p2": FakeDocSnapshot(exists=True, data={"posts": _make_pushes(10)})},
+    )
+    crawler = PttChatCrawler(writer)
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(ARTICLE_HTML))
+
+    crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    posts_write = next(c for c in writer.write_calls if c["collection"] == "pttPosts")
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert posts_write["document_id"] == "20260806_intraday_p2"
+    assert thread_write["data"]["part"] == 2
+
+
+def test_run_does_not_advance_fingerprint_when_posts_write_fails(monkeypatch):
+    article_url = "https://www.ptt.cc/bbs/Stock/M.1785976206.A.458.html"
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(exists=True, data={"date": "20260806", "article_url": article_url, "last_fingerprint": None})
+    )
+
+    def failing_write(collection, document_id, data, merge=False):
+        raise RuntimeError("400 exceeds the maximum size")
+
+    writer.write_document = failing_write
+    crawler = PttChatCrawler(writer)
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(ARTICLE_HTML))
+
+    with pytest.raises(RuntimeError):
+        crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+
+def _stored_posts_writer(thread_data: dict, stored: dict[str, list[dict]]) -> FakeFirestoreWriter:
+    return FakeFirestoreWriter(
+        FakeDocSnapshot(exists=True, data=thread_data),
+        {doc_id: FakeDocSnapshot(exists=True, data={"posts": posts}) for doc_id, posts in stored.items()},
+    )
+
+
+def test_drop_stored_pushes_filters_across_all_parts_and_keeps_order():
+    stored_p1 = _make_pushes(3, prefix="a")
+    stored_p2 = _make_pushes(2, prefix="b")
+    writer = _stored_posts_writer({}, {"20260806_intraday": stored_p1, "20260806_intraday_p2": stored_p2})
+    crawler = PttChatCrawler(writer)
+    fresh = _make_pushes(2, prefix="c")
+
+    result = crawler.drop_stored_pushes("20260806_intraday", stored_p1 + stored_p2 + fresh)
+
+    assert result == fresh
+
+
+def test_run_does_not_duplicate_head_pushes_into_new_part_when_cursor_lost(monkeypatch):
+    """
+    指紋游標失效（被 PTT 隱藏）時，畫面開頭那段舊推文已寫在前一個分片，
+    不能再被寫進新分片尾端，否則下午的訊息會出現在凌晨訊息前面
+    """
+    article_url = "https://www.ptt.cc/bbs/Stock/M.1785976206.A.458.html"
+    head = _make_pushes(3, prefix="afternoon")
+    tail_new = _make_pushes(2, prefix="earlymorning")
+    visible_html = "<html><body>" + "".join(
+        f'<div class="push"><span class="push-tag">推</span><span class="push-userid">{p["userid"]}</span>'
+        f'<span class="push-content">: {p["content"]}</span><span class="push-ipdatetime"> {p["time"]}</span></div>'
+        for p in head + tail_new
+    ) + "</body></html>"
+    writer = _stored_posts_writer(
+        {"date": "20260806", "article_url": article_url, "last_fingerprint": "hidden-fingerprint", "part": 1},
+        {"20260806_intraday": head},
+    )
+    crawler = PttChatCrawler(writer)
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(visible_html))
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert "新增 2 則推文" in message
+    posts_write = next(c for c in writer.write_calls if c["collection"] == "pttPosts")
+    assert posts_write["data"]["posts"] == firestore.ArrayUnion(tail_new)
+
+
+def test_run_advances_cursor_when_all_visible_pushes_already_stored(monkeypatch):
+    article_url = "https://www.ptt.cc/bbs/Stock/M.1785976206.A.458.html"
+    writer_for_fetch = FakeFirestoreWriter(FakeDocSnapshot(exists=False))
+    visible = PttChatCrawler(writer_for_fetch)
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(ARTICLE_HTML))
+    stored = visible.fetch_pushes(article_url)
+
+    writer = _stored_posts_writer(
+        {"date": "20260806", "article_url": article_url, "last_fingerprint": "hidden-fingerprint", "part": 1},
+        {"20260806_intraday": stored},
+    )
+    crawler = PttChatCrawler(writer)
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "無新增推文"
+    assert not any(c["collection"] == "pttPosts" for c in writer.write_calls)
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert thread_write["data"]["last_fingerprint"] == PttChatCrawler.compute_fingerprint(stored[-1])
+
+
+# ---------------------------------------------------------------------------
+# 推文自動更新（poll）：不受文章頁 10 分鐘快取影響的增量更新
+# ---------------------------------------------------------------------------
+
+POLL_URL = "/poll/Stock/M.1785976206.A.458.html?cacheKey=2117-1&offset=100&offset-sig=sig100"
+NEXT_POLL_URL = "/poll/Stock/M.1785976206.A.458.html?cacheKey=2117-1&offset=200&offset-sig=sig200"
+ARTICLE_URL = "https://www.ptt.cc/bbs/Stock/M.1785976206.A.458.html"
+
+ARTICLE_WITH_POLL_HTML = ARTICLE_HTML.replace(
+    '<div id="main-content">',
+    '<div id="article-polling" data-pollurl="/poll/Stock/M.1785976206.A.458.html?cacheKey=2117-1'
+    '&amp;offset=100&amp;offset-sig=sig100" data-longpollurl="/v1/longpoll?id=abc" data-offset="100">'
+    "推文自動更新已關閉</div>\n<div id=\"main-content\">",
+)
+
+
+def _push_html(userid: str, content: str, time: str = "08/06 10:30") -> str:
+    """與 PTT poll 回傳的 contentHtml 相同結構"""
+    return (
+        f'<div class="push"><span class="hl push-tag">推 </span>'
+        f'<span class="f3 hl push-userid">{userid}     </span>'
+        f'<span class="f3 push-content">: {content}</span>'
+        f'<span class="push-ipdatetime"> {time}\n</span></div>'
+    )
+
+
+def _poll_response(contents: list[tuple[str, str]], next_poll_url: str = NEXT_POLL_URL) -> FakeResponse:
+    return FakeResponse(
+        json_data={
+            "contentHtml": "".join(_push_html(userid, content) for userid, content in contents),
+            "pollUrl": next_poll_url,
+            "success": True,
+        }
+    )
+
+
+def test_parse_poll_url_reads_data_pollurl_and_unescapes_html():
+    assert ptt_chat.parse_poll_url(ARTICLE_WITH_POLL_HTML) == POLL_URL
+
+
+def test_parse_poll_url_returns_none_without_polling_element():
+    assert ptt_chat.parse_poll_url(ARTICLE_HTML) is None
+
+
+def test_fetch_article_snapshot_returns_pushes_and_poll_url(crawler: PttChatCrawler, monkeypatch):
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(ARTICLE_WITH_POLL_HTML))
+
+    snapshot = crawler.fetch_article_snapshot(ARTICLE_URL)
+
+    assert snapshot is not None
+    assert len(snapshot["pushes"]) == 3
+    assert snapshot["poll_url"] == POLL_URL
+
+
+def test_poll_new_pushes_sends_offset_signature_as_size_and_parses_content(crawler: PttChatCrawler, monkeypatch):
+    requested: list[tuple[str, dict]] = []
+
+    def fake_get(url, *a, **k):
+        requested.append((url, k.get("params")))
+        return _poll_response([("abc", "大家好"), ("def", "早安")])
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    result = crawler.poll_new_pushes(POLL_URL)
+
+    assert requested == [("https://www.ptt.cc" + POLL_URL, {"size": "100", "size-sig": "sig100"})]
+    assert result is not None
+    assert result["poll_url"] == NEXT_POLL_URL
+    assert [(p["userid"], p["content"], p["time"]) for p in result["pushes"]] == [
+        ("abc", "大家好", "08/06 10:30"),
+        ("def", "早安", "08/06 10:30"),
+    ]
+
+
+def test_poll_new_pushes_returns_empty_pushes_when_nothing_new(crawler: PttChatCrawler, monkeypatch):
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: _poll_response([], next_poll_url=POLL_URL))
+
+    result = crawler.poll_new_pushes(POLL_URL)
+
+    assert result == {"pushes": [], "poll_url": POLL_URL}
+
+
+def test_poll_new_pushes_returns_none_when_cursor_invalid(crawler: PttChatCrawler, monkeypatch):
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(json_data={"success": False}))
+
+    assert crawler.poll_new_pushes(POLL_URL) is None
+
+
+def test_poll_new_pushes_returns_none_on_request_error_or_bad_json(crawler: PttChatCrawler, monkeypatch):
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(status_code=500))
+    assert crawler.poll_new_pushes(POLL_URL) is None
+
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse(text="<html></html>"))
+    assert crawler.poll_new_pushes(POLL_URL) is None
+
+
+def test_poll_new_pushes_returns_none_without_signed_offset(crawler: PttChatCrawler):
+    assert crawler.poll_new_pushes("/poll/Stock/M.1.A.1.html?cacheKey=1") is None
+
+
+def _poll_thread_data(**overrides: object) -> dict:
+    return {
+        "date": "20260806",
+        "article_url": ARTICLE_URL,
+        "last_fingerprint": "fp",
+        "poll_url": POLL_URL,
+        "part": 1,
+        **overrides,
+    }
+
+
+def test_run_with_poll_url_uses_poll_only_and_advances_cursor(monkeypatch):
+    """有游標時只打 poll，不抓文章頁，並把游標推進到回傳的下一個 poll 網址"""
+    writer = FakeFirestoreWriter(FakeDocSnapshot(exists=True, data=_poll_thread_data()))
+    crawler = PttChatCrawler(writer)
+    requested_urls: list[str] = []
+
+    def fake_get(url, *a, **k):
+        requested_urls.append(url)
+        return _poll_response([("abc", "大家好"), ("def", "早安")])
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "新增 2 則推文"
+    assert requested_urls == ["https://www.ptt.cc" + POLL_URL]
+    posts_write = next(c for c in writer.write_calls if c["collection"] == "pttPosts")
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert [p["userid"] for p in posts_write["data"]["posts"].values] == ["abc", "def"]
+    assert thread_write["data"]["poll_url"] == NEXT_POLL_URL
+    assert thread_write["data"]["last_fingerprint"] == PttChatCrawler.compute_fingerprint(
+        {"push_tag": "推", "userid": "def", "content": "早安", "time": "08/06 10:30"}
+    )
+
+
+def test_run_with_poll_url_writes_nothing_when_no_new_pushes(monkeypatch):
+    writer = FakeFirestoreWriter(FakeDocSnapshot(exists=True, data=_poll_thread_data()))
+    crawler = PttChatCrawler(writer)
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: _poll_response([], next_poll_url=POLL_URL))
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "無新增推文"
+    assert writer.write_calls == []
+
+
+def test_run_ignores_poll_url_from_previous_day(monkeypatch):
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(exists=True, data=_poll_thread_data(date="20260805", article_url="https://old"))
+    )
+    crawler = PttChatCrawler(writer)
+    requested_urls: list[str] = []
+
+    def fake_get(url, *a, **k):
+        requested_urls.append(url)
+        return FakeResponse(BOARD_INDEX_HTML)
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert not any("/poll/" in url for url in requested_urls)
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert thread_write["data"]["poll_url"] is None
+
+
+def test_run_falls_back_to_article_page_when_poll_cursor_invalid(monkeypatch):
+    """poll 失效（例如文章被改寫）時退回抓文章頁，並用文章頁的 poll 網址重建游標"""
+    writer = FakeFirestoreWriter(FakeDocSnapshot(exists=True, data=_poll_thread_data(last_fingerprint=None)))
+    crawler = PttChatCrawler(writer)
+
+    def fake_get(url, *a, **k):
+        if url == "https://www.ptt.cc" + POLL_URL:
+            # 第一次（thread 游標）失效，第二次（文章頁重建後補抓）成功且沒有更多推文
+            if not getattr(fake_get, "failed_once", False):
+                fake_get.failed_once = True
+                return FakeResponse(json_data={"success": False})
+            return _poll_response([], next_poll_url=NEXT_POLL_URL)
+        return FakeResponse(ARTICLE_WITH_POLL_HTML)
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "新增 3 則推文"
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert thread_write["data"]["poll_url"] == NEXT_POLL_URL
+
+
+def test_run_rebuild_catches_up_stale_snapshot_with_immediate_poll(monkeypatch):
+    """第一次執行（沒有游標）時文章頁是快取的舊快照，要立刻 poll 補上快照之後的推文"""
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(exists=True, data={"date": "20260806", "article_url": ARTICLE_URL, "last_fingerprint": None})
+    )
+    crawler = PttChatCrawler(writer)
+
+    def fake_get(url, *a, **k):
+        if url == "https://www.ptt.cc" + POLL_URL:
+            return _poll_response([("newer", "最新推文")])
+        return FakeResponse(ARTICLE_WITH_POLL_HTML)
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "新增 4 則推文"
+    posts_write = next(c for c in writer.write_calls if c["collection"] == "pttPosts")
+    assert [p["userid"] for p in posts_write["data"]["posts"].values][-1] == "newer"
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert thread_write["data"]["poll_url"] == NEXT_POLL_URL
+
+
+def test_run_rebuild_drops_poll_url_when_catch_up_fails(monkeypatch):
+    """補抓失敗就不保留游標（快照位置可能落後已寫入的內容），下次重新抓文章頁"""
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(exists=True, data={"date": "20260806", "article_url": ARTICLE_URL, "last_fingerprint": None})
+    )
+    crawler = PttChatCrawler(writer)
+
+    def fake_get(url, *a, **k):
+        if "/poll/" in url:
+            return FakeResponse(status_code=500)
+        return FakeResponse(ARTICLE_WITH_POLL_HTML)
+
+    monkeypatch.setattr(ptt_chat.requests, "get", fake_get)
+
+    message = crawler.run(now=datetime(2026, 8, 6, 10, 30))
+
+    assert message == "新增 3 則推文"
+    thread_write = next(c for c in writer.write_calls if c["collection"] == "pttThreads")
+    assert thread_write["data"]["poll_url"] is None

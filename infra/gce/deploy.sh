@@ -26,8 +26,9 @@ CA_PASSWORD="$(fetch_secret shioaji-ca-password)"
 cat > "$APP_DIR/.env" <<ENV
 GCP_PROJECT_ID=${PROJECT_ID}
 PUBSUB_TOPIC_ID=price-updates
+PUBSUB_TOPIC_ID_REALTIME=price-realtime
 PUBSUB_SUBSCRIPTION_ID_ANALYZER=price-analyzer-subscription
-PUBSUB_SUBSCRIPTION_ID_BROADCASTER=price-broadcaster-subscription
+PUBSUB_SUBSCRIPTION_ID_BROADCASTER=price-realtime-broadcaster-subscription
 API_KEY=${API_KEY}
 SECRET_KEY=${SECRET_KEY}
 CA_PASSWORD=${CA_PASSWORD}

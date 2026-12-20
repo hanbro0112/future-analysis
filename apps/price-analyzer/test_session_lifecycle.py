@@ -1,10 +1,9 @@
 """
 測試 analyzer 的時段生命週期：窗口結束時關閉訂閱並 flush 剩餘資料、
-失敗時一樣完成收尾、每個時段使用全新連線，以及交易時段判斷含國定假日。
+失敗時一樣完成收尾、每個時段使用全新連線，以及定時器每秒發布即時資料。
 """
 import sys
 import threading
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -58,11 +57,21 @@ class FakeFirestoreWriter:
 
 
 class FakePublisher:
-    def __init__(self, project_id: str) -> None:
+    instances: list["FakePublisher"] = []
+
+    def __init__(self, project_id: str, async_mode: bool = False) -> None:
         self.closed = False
+        self.ensured_topics: list[str] = []
+        self.published: list[tuple[str, dict]] = []
+        FakePublisher.instances.append(self)
 
     def ensure_topic_exists(self, topic_id: str) -> str:
+        self.ensured_topics.append(topic_id)
         return topic_id
+
+    def publish_message_async(self, topic_id: str, data: dict, **attributes: str) -> bool:
+        self.published.append((topic_id, data))
+        return True
 
     def close(self) -> None:
         self.closed = True
@@ -95,6 +104,7 @@ class FakeSubscriber:
 @pytest.fixture(autouse=True)
 def fake_cloud_clients(monkeypatch: pytest.MonkeyPatch):
     FakeFirestoreWriter.instances = []
+    FakePublisher.instances = []
     FakeSubscriber.instances = []
     FakeSubscriber.messages = [TICK_MESSAGE]
     FakeSubscriber.error = None
@@ -139,9 +149,10 @@ def test_session_flushes_pending_minute_and_releases_everything_when_window_clos
     subscriber = FakeSubscriber.instances[0]
     assert not thread.is_alive()
     assert outcome["error"] is None
-    assert ("market/MXF/20260727", "1030") in writer.documents  # 未滿一分鐘的資料在收尾時被寫出
+    assert ("market/MXF/20260727", "D01") in writer.documents  # 未滿一分鐘的資料在收尾時被寫進小時文件
     assert subscriber.closed.is_set()
     assert writer.closed is True
+    assert all(publisher.closed for publisher in FakePublisher.instances)
 
 
 def test_failed_subscription_still_flushes_and_releases_then_raises() -> None:
@@ -152,7 +163,7 @@ def test_failed_subscription_still_flushes_and_releases_then_raises() -> None:
 
     writer = FakeFirestoreWriter.instances[0]
     assert isinstance(outcome["error"], RuntimeError)
-    assert ("market/MXF/20260727", "1030") in writer.documents
+    assert ("market/MXF/20260727", "D01") in writer.documents
     assert FakeSubscriber.instances[0].closed.is_set()
     assert writer.closed is True
 
@@ -194,14 +205,68 @@ def test_stop_flush_timer_is_safe_when_no_timer() -> None:
     price_analyzer.stop_flush_timer(threading.Lock(), {"timer": None})
 
 
-@pytest.mark.parametrize(
-    ("dt", "expected"),
-    [
-        (datetime(2026, 7, 27, 10, 30), True),
-        (datetime(2026, 10, 9, 10, 30), False),  # 國慶補假
-        (datetime(2026, 8, 3, 2, 0), False),  # 週日沒有夜盤，週一凌晨不開
-        (datetime(2026, 7, 28, 5, 0), True),  # 週一夜盤的最後一分鐘
-    ],
-)
-def test_aggregator_trading_hours_follow_shared_calendar(dt: datetime, expected: bool) -> None:
-    assert MinuteAggregator()._is_in_trading_hours(dt) is expected
+class RecordingRealtimePublisher:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.calls = 0
+        self.error = error
+
+    def publish_once(self) -> int:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return 1
+
+
+def test_session_creates_realtime_topic_and_publishes_every_second() -> None:
+    state = {"active": True}
+    thread, _ = run_session_in_thread(lambda: state["active"])
+    _wait_for_subscriber()
+
+    # session 內有兩個 publisher：確認 tick topic 用的（用完即關）與即時推送用的
+    realtime = next(p for p in FakePublisher.instances if "price-realtime" in p.ensured_topics)
+    for _ in range(300):  # 定時器每秒跑一次，等第一則即時訊息送出
+        if realtime.published:
+            break
+        threading.Event().wait(0.01)
+    state["active"] = False
+    thread.join(timeout=5)
+
+    publisher = realtime
+    topic_id, message = publisher.published[0]
+    assert topic_id == "price-realtime"
+    assert message["type"] == "bar"
+    assert message["current"]["time"] == "1030"
+    assert publisher.closed is True
+
+
+def test_schedule_auto_flush_publishes_and_reschedules() -> None:
+    publisher = RecordingRealtimePublisher()
+    timer_ref: dict = {"timer": object()}  # 非 None 代表沒有被取消
+
+    price_analyzer.schedule_auto_flush(MinuteAggregator(), threading.Lock(), timer_ref, publisher)  # type: ignore[arg-type]
+    next_timer = timer_ref["timer"]
+    next_timer.cancel()
+
+    assert publisher.calls == 1
+    assert isinstance(next_timer, threading.Timer)
+
+
+def test_schedule_auto_flush_keeps_running_when_publish_fails() -> None:
+    """發布失敗只記錄，不能讓定時器停下來（否則之後所有秒都不會推送，也不會 flush）"""
+    publisher = RecordingRealtimePublisher(error=RuntimeError("pubsub down"))
+    timer_ref: dict = {"timer": object()}
+
+    price_analyzer.schedule_auto_flush(MinuteAggregator(), threading.Lock(), timer_ref, publisher)  # type: ignore[arg-type]
+    next_timer = timer_ref["timer"]
+    next_timer.cancel()
+
+    assert publisher.calls == 1
+    assert isinstance(next_timer, threading.Timer)
+
+
+def test_schedule_auto_flush_does_not_reschedule_after_cancel() -> None:
+    timer_ref: dict = {"timer": None}
+
+    price_analyzer.schedule_auto_flush(MinuteAggregator(), threading.Lock(), timer_ref, None)
+
+    assert timer_ref["timer"] is None

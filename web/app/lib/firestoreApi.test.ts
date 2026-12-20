@@ -15,6 +15,7 @@ const mockSetDoc = jest.fn();
 jest.mock('firebase/firestore', () => ({
   collection: jest.fn(),
   query: jest.fn(),
+  where: jest.fn(),
   orderBy: jest.fn(),
   limit: jest.fn(),
   getDocs: jest.fn(),
@@ -33,44 +34,124 @@ describe('subscribeToPttPosts', () => {
     jest.clearAllMocks();
   });
 
-  it('用 {date}_{session} 組出文件路徑並訂閱', () => {
-    mockOnSnapshot.mockReturnValue(() => {});
+  type SnapHandler = (snap: { data: () => { posts?: PttPush[]; is_full?: boolean } | undefined }) => void;
+
+  /** 依 doc() 傳入的文件 ID 記錄各分片的 onSnapshot handler 與取消函數 */
+  function captureHandlers() {
+    const handlers = new Map<string, SnapHandler>();
+    const unsubscribers = new Map<string, jest.Mock>();
+    const errorHandlers = new Map<string, (error: Error) => void>();
+    mockDoc.mockImplementation((...args: unknown[]) => args[args.length - 1] as string);
+    mockOnSnapshot.mockImplementation((docId: string, handler: SnapHandler, onError: (error: Error) => void) => {
+      handlers.set(docId, handler);
+      errorHandlers.set(docId, onError);
+      const unsubscribe = jest.fn();
+      unsubscribers.set(docId, unsubscribe);
+      return unsubscribe;
+    });
+    return { handlers, unsubscribers, errorHandlers };
+  }
+
+  const makePush = (userid: string): PttPush => ({ push_tag: '推', userid, content: 'hi', time: '08/06 13:31' });
+
+  afterEach(() => {
+    mockDoc.mockImplementation(() => 'fake-doc-ref');
+  });
+
+  it('用 {date}_{session} 組出第 1 片文件路徑並訂閱', () => {
+    const { handlers } = captureHandlers();
 
     subscribeToPttPosts('intraday', '20260806', jest.fn());
 
     expect(mockDoc).toHaveBeenCalledWith({}, 'pttPosts', '20260806_intraday');
-    expect(mockOnSnapshot).toHaveBeenCalled();
+    expect([...handlers.keys()]).toEqual(['20260806_intraday']);
   });
 
   it('收到新資料時，把 posts 陣列傳給 callback', () => {
-    let snapshotHandler: (snap: { exists: () => boolean; data: () => { posts?: PttPush[] } | undefined }) => void =
-      () => {};
-    mockOnSnapshot.mockImplementation((_ref: unknown, handler: typeof snapshotHandler) => {
-      snapshotHandler = handler;
-      return () => {};
-    });
+    const { handlers } = captureHandlers();
     const callback = jest.fn();
-    const posts: PttPush[] = [{ push_tag: '推', userid: 'a', content: 'hi', time: '08/06 13:31' }];
+    const posts = [makePush('a')];
 
     subscribeToPttPosts('afterhours', '20260806', callback);
-    snapshotHandler({ exists: () => true, data: () => ({ posts }) });
+    handlers.get('20260806_afterhours')!({ data: () => ({ posts }) });
 
     expect(callback).toHaveBeenCalledWith(posts);
   });
 
   it('文件不存在時，callback 收到空陣列', () => {
-    let snapshotHandler: (snap: { exists: () => boolean; data: () => { posts?: PttPush[] } | undefined }) => void =
-      () => {};
-    mockOnSnapshot.mockImplementation((_ref: unknown, handler: typeof snapshotHandler) => {
-      snapshotHandler = handler;
-      return () => {};
-    });
+    const { handlers } = captureHandlers();
     const callback = jest.fn();
 
     subscribeToPttPosts('intraday', '20260806', callback);
-    snapshotHandler({ exists: () => false, data: () => undefined });
+    handlers.get('20260806_intraday')!({ data: () => undefined });
 
     expect(callback).toHaveBeenCalledWith([]);
+  });
+
+  it('沒有 is_full 標記時不會訂閱下一片', () => {
+    const { handlers } = captureHandlers();
+
+    subscribeToPttPosts('intraday', '20260806', jest.fn());
+    handlers.get('20260806_intraday')!({ data: () => ({ posts: [makePush('a')] }) });
+
+    expect([...handlers.keys()]).toEqual(['20260806_intraday']);
+  });
+
+  it('看到 is_full 就訂閱下一片（與則數無關），所有分片快照到齊後才回呼並依序串接', () => {
+    const { handlers } = captureHandlers();
+    const callback = jest.fn();
+
+    subscribeToPttPosts('afterhours', '20260806', callback);
+    handlers.get('20260806_afterhours')!({ data: () => ({ posts: [makePush('p1')], is_full: true }) });
+
+    expect([...handlers.keys()]).toEqual(['20260806_afterhours', '20260806_afterhours_p2']);
+    expect(callback).not.toHaveBeenCalled();
+
+    handlers.get('20260806_afterhours_p2')!({ data: () => ({ posts: [makePush('p2')] }) });
+
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(callback).toHaveBeenCalledWith([makePush('p1'), makePush('p2')]);
+  });
+
+  it('分片即時被標記 is_full 後，會接著訂閱尚未存在的下一片並於寫入時更新', () => {
+    const { handlers } = captureHandlers();
+    const callback = jest.fn();
+
+    subscribeToPttPosts('afterhours', '20260806', callback);
+    handlers.get('20260806_afterhours')!({ data: () => ({ posts: [makePush('p1')] }) });
+    handlers.get('20260806_afterhours')!({ data: () => ({ posts: [makePush('p1')], is_full: true }) });
+    handlers.get('20260806_afterhours_p2')!({ data: () => undefined });
+    handlers.get('20260806_afterhours_p2')!({ data: () => ({ posts: [makePush('p2')] }) });
+
+    expect(callback).toHaveBeenLastCalledWith([makePush('p1'), makePush('p2')]);
+  });
+
+  it('下一片監聽失敗時，仍回呼已取得的分片', () => {
+    const { handlers, errorHandlers } = captureHandlers();
+    const callback = jest.fn();
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    subscribeToPttPosts('afterhours', '20260806', callback);
+    handlers.get('20260806_afterhours')!({ data: () => ({ posts: [makePush('p1')], is_full: true }) });
+    errorHandlers.get('20260806_afterhours_p2')!(new Error('permission-denied'));
+
+    expect(callback).toHaveBeenCalledWith([makePush('p1')]);
+    expect(errorSpy).toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it('取消訂閱時會取消所有分片的監聽，且之後不再回呼', () => {
+    const { handlers, unsubscribers } = captureHandlers();
+    const callback = jest.fn();
+
+    const unsubscribe = subscribeToPttPosts('afterhours', '20260806', callback);
+    handlers.get('20260806_afterhours')!({ data: () => ({ posts: [makePush('p1')], is_full: true }) });
+    unsubscribe();
+    handlers.get('20260806_afterhours_p2')!({ data: () => ({ posts: [makePush('late')] }) });
+
+    expect(unsubscribers.get('20260806_afterhours')).toHaveBeenCalled();
+    expect(unsubscribers.get('20260806_afterhours_p2')).toHaveBeenCalled();
+    expect(callback).not.toHaveBeenCalled();
   });
 });
 
