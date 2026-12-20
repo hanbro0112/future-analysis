@@ -4,6 +4,8 @@
 
 <a href="https://txfutures.com/" target="_blank">https://txfutures.com </a>
 
+<p align="center"><img src="docs/overview.png" alt="系統架構介紹圖" width="600"></p>
+
 ## 專案架構總覽
 
 Monorepo 包含一個前端專案與一組 Python 後端服務（常駐服務跑在 GCE VM，定時任務跑在 Cloud Functions），共用同一個 Firebase/GCP 專案。
