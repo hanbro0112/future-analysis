@@ -47,3 +47,4 @@ saved-data/
 
 # claude 個人設定檔
 .claude/settings.local.json
+.claude/launch.json

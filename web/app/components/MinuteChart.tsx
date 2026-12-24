@@ -3,7 +3,7 @@
 import { useState, useMemo, useId, memo } from 'react'
 import { ComposedChart, Line, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceDot } from 'recharts'
 import type { MinuteChartPoint } from '../types/minuteData'
-import { computePriceAxis } from '../lib/priceAxis'
+import { computePriceAxis, getAxisPrices }from '../lib/priceAxis'
 import {
   DAY_TIME_RANGE,
   NIGHT_TIME_RANGE,
@@ -148,7 +148,8 @@ const MinuteChart = ({ data, title = '分鐘級走勢', marketType = 'regular', 
   }, [marketType]);
 
   // 計算價格資料
-  const prices = hasData ? normalizedData.flatMap(d => [d.avg_price, d.high, d.low]) : [];
+  // 含加權指數；盤前指數已在 buildChartRows 排除
+  const prices = getAxisPrices(chartData);
 
   // 計算 Y 軸範圍和刻度：有基準價時以基準價為中心（尚無分鐘資料也一樣）
   const priceAxis = computePriceAxis(prices, referencePrice);
@@ -207,7 +208,7 @@ const MinuteChart = ({ data, title = '分鐘級走勢', marketType = 'regular', 
       </div>
       
       <ResponsiveContainer width="100%" height={400}>
-        <ComposedChart data={chartData} margin={{ top: 10, right: 10, left: 0, bottom: 30 }}>
+        <ComposedChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 30 }}>
           <defs>
             <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="0">
               {gradientStops.map((stop, index) => (

@@ -1,4 +1,21 @@
-import { computePriceAxis } from './priceAxis';
+import { computePriceAxis, getAxisPrices } from './priceAxis';
+
+describe('getAxisPrices', () => {
+  it('納入加權指數，略過沒有資料的分鐘', () => {
+    expect(
+      getAxisPrices([
+        { avg_price: 20000, high: 20010, low: 19990, taiex: 20300 },
+        { avg_price: null, high: null, low: null },
+      ])
+    ).toEqual([20000, 20010, 19990, 20300]);
+  });
+
+  it('加權指數超出期貨價格時，% 刻度跟著擴增', () => {
+    const prices = getAxisPrices([{ avg_price: 20000, high: 20010, low: 19990, taiex: 20300 }]);
+
+    expect(computePriceAxis(prices, 20000)?.ticks).toEqual([19800, 20000, 20200, 20400]);
+  });
+});
 
 describe('computePriceAxis', () => {
   it('有基準價、資料在 ±1% 內：刻度為 ±1%、顯示範圍 ±1.5%', () => {

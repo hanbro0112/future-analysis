@@ -9,6 +9,23 @@ export interface PriceAxis {
   ticks?: number[];
 }
 
+/** 決定 Y 軸範圍的一列資料；沒有資料的分鐘數值為 null */
+export interface AxisPriceRow {
+  avg_price: number | null;
+  high: number | null;
+  low: number | null;
+  taiex?: number;
+}
+
+/**
+ * 收集 Y 軸要涵蓋的所有價格。
+ * 加權指數不論是否勾選顯示都納入，切換勾選時刻度才不會跳動。
+ */
+export const getAxisPrices = (rows: AxisPriceRow[]): number[] =>
+  rows
+    .flatMap(row => [row.avg_price, row.high, row.low, row.taiex])
+    .filter((price): price is number => price != null);
+
 /** 以基準價為中心，1% 為刻度間隔；刻度至少 ±1%，超出時單向擴增到整數百分比 */
 const getReferenceAxis = (prices: number[], referencePrice: number): PriceAxis => {
   const onePercent = referencePrice * 0.01;
