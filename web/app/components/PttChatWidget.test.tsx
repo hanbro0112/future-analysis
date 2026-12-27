@@ -538,6 +538,25 @@ describe('PttChatWidget', () => {
     }
   });
 
+  it('當天沒有推文時顯示上一篇，已讀位置記在該篇的日期', async () => {
+    // 起始日期用台北今天，候選日期才會包含往前的平日
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date()).replace(/-/g, '');
+    mockGetPttSessionDate.mockReturnValue(today);
+    mockSubscribeToPttPosts.mockImplementation((_s: unknown, date: string, callback: (posts: PttPush[]) => void) => {
+      callback(date === today ? [] : samplePosts);
+      return jest.fn();
+    });
+    mockUseAuth.mockReturnValue({ user: { uid: 'uid-1' } });
+
+    render(<PttChatWidget />);
+    expandWidget();
+
+    expect(await screen.findByText('大家早安！')).toBeInTheDocument();
+    const [, fallbackDate] = mockSubscribeToPttPosts.mock.calls[1];
+    expect(fallbackDate < today).toBe(true);
+    expect(mockGetPttReadState).toHaveBeenCalledWith('uid-1', 'intraday', fallbackDate);
+  });
+
   it('切換分頁會用新的 session 重新訂閱', async () => {
     mockUseAuth.mockReturnValue({ user: { uid: 'uid-1' } });
 

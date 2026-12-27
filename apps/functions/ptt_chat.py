@@ -441,11 +441,11 @@ class PttChatCrawler:
         """
         執行一次爬取（由 Cloud Scheduler 每分鐘觸發）
 
-        流程：先看有無已解析的文章網址，沒有再嘗試解析，若還是沒有則結束本次更新
+        流程：先看有無已解析的文章網址，沒有再嘗試解析；找不到就沿用同盤別上一篇，連上一篇都沒有才結束本次更新
 
         `pttThreads` 只維護 intraday/afterhours 兩份文件（文件 ID 就是 session），
         不像 `pttPosts` 按日期各自累積歷史；文件內用 `date` 欄位記錄目前鎖定的文章屬於哪一天，
-        跨天時視為過期，不能沿用舊的 article_url/last_fingerprint/poll_url
+        跨天後一旦找到新文章就覆蓋舊的 article_url/last_fingerprint/poll_url
 
         推文取得方式：
         - 有 `poll_url` 游標：只打一次 poll 取回游標之後的新推文（即時，不受文章頁 10 分鐘快取影響）
@@ -472,24 +472,35 @@ class PttChatCrawler:
             date_title_str = target_date.strftime("%Y/%m/%d")
             article_url = self.find_article_url(session, date_title_str)
 
-            if not article_url:
-                message = f"{date_title_str} {SESSION_TITLE_KEYWORD[session]} 文章尚未找到，本次跳過"
-                print(f"⏸️  {message}")
-                return message
+            if article_url:
+                self.firestore_writer.write_document(
+                    collection="pttThreads",
+                    document_id=session,
+                    data={
+                        "date": target_date_key,
+                        "article_url": article_url,
+                        "last_fingerprint": None,
+                        "poll_url": None,
+                        "part": 1,
+                    },
+                    merge=True,
+                )
+                print(f"✅ 已鎖定文章: {article_url}")
+            else:
+                # 當天文章找不到（國定假日、晚發文）：沿用同盤別上一篇，推文寫回它原本日期的文件
+                article_url = thread_data.get("article_url")
+                previous_date_key = thread_data.get("date")
+                if not article_url or not previous_date_key:
+                    message = f"{date_title_str} {SESSION_TITLE_KEYWORD[session]} 文章尚未找到，本次跳過"
+                    print(f"⏸️  {message}")
+                    return message
 
-            self.firestore_writer.write_document(
-                collection="pttThreads",
-                document_id=session,
-                data={
-                    "date": target_date_key,
-                    "article_url": article_url,
-                    "last_fingerprint": None,
-                    "poll_url": None,
-                    "part": 1,
-                },
-                merge=True,
-            )
-            print(f"✅ 已鎖定文章: {article_url}")
+                print(f"↩️  {date_title_str} 文章尚未找到，沿用 {previous_date_key} 的文章: {article_url}")
+                target_date_key = previous_date_key
+                posts_doc_id = f"{target_date_key}_{session}"
+                last_fingerprint = thread_data.get("last_fingerprint")
+                poll_url = thread_data.get("poll_url")
+                start_part = int(thread_data.get("part") or 1)
 
         if poll_url:
             polled = self.poll_new_pushes(poll_url)

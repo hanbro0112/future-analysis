@@ -8,13 +8,13 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { useAuth } from '../lib/AuthContext';
 import {
-  subscribeToPttPosts,
   getPttReadState,
   savePttReadState,
   getPttWindowSize,
   savePttWindowSize,
 } from '../lib/firestoreApi';
 import { getCurrentPttSession, getPttSessionDate } from '../lib/pttSession';
+import { getPttDateCandidates, subscribeToLatestPttPosts } from '../lib/pttLatestPosts';
 import { parsePttContent, extractImageUrls } from '../lib/pttContent';
 import type { PttPush, PttSession } from '../types/pttChat';
 
@@ -49,6 +49,8 @@ export default function PttChatWidget() {
   const [isOpen, setIsOpen] = useState(false);
   const [session, setSession] = useState<PttSession>(() => getCurrentPttSession());
   const [posts, setPosts] = useState<PttPush[]>([]);
+  // posts 實際所屬的日期（當天沒資料時會是同盤別上一篇的日期）；null 代表尚未載入
+  const [postsDate, setPostsDate] = useState<string | null>(null);
   // null 代表尚未從 Firestore 載入完成，跟「已載入、確實無已讀紀錄」的 -1 分開表示，避免誤判
   const [lastReadIndex, setLastReadIndex] = useState<number | null>(null);
   const [size, setSize] = useState({ width: DEFAULT_WIDTH_PX, height: DEFAULT_HEIGHT_PX });
@@ -98,24 +100,41 @@ export default function PttChatWidget() {
 
   // 切換分頁時重新讀取該分頁的已讀位置，並重置捲動還原狀態與新訊息基準
   useEffect(() => {
-    if (!uid) return;
+    if (!uid || !postsDate) return;
 
+    let isStale = false;
     hasRestoredScrollRef.current = false;
     setLastReadIndex(null);
-    getPttReadState(uid, session, dateStr).then((index) => {
-      setLastReadIndex(index);
+    getPttReadState(uid, session, postsDate).then((index) => {
+      if (!isStale) setLastReadIndex(index);
     });
-  }, [uid, session, dateStr]);
+    return () => {
+      isStale = true;
+    };
+  }, [uid, session, postsDate]);
 
   // 訂閱目前分頁的即時訊息（收合時仍持續訂閱，維持未讀提醒正確）
   useEffect(() => {
     if (!uid) return;
 
     // 換分頁/日期時清掉舊資料與渲染範圍，避免用上一個分頁的推文數決定新分頁的起點
+    const resetView = () => {
+      setLastReadIndex(null);
+      setWindowStart(null);
+      setWindowEnd(null);
+    };
+    let currentDate: string | null = null;
     setPosts([]);
-    setWindowStart(null);
-    setWindowEnd(null);
-    return subscribeToPttPosts(session, dateStr, setPosts);
+    setPostsDate(null);
+    resetView();
+
+    return subscribeToLatestPttPosts(session, getPttDateCandidates(dateStr), (nextPosts, date) => {
+      // 從上一篇切到當天文章（或反過來）時，渲染範圍與已讀位置都要重新決定
+      if (currentDate !== null && currentDate !== date) resetView();
+      currentDate = date;
+      setPosts(nextPosts);
+      setPostsDate(date);
+    });
   }, [uid, session, dateStr]);
 
   // 首批推文載入後鎖定渲染起點，之後新推文只會往後附加，不會讓最上面的訊息被擠掉
@@ -179,19 +198,19 @@ export default function PttChatWidget() {
   }, []);
 
   const persistReadIndex = useCallback((index: number) => {
-    if (!uid) return;
+    if (!uid || !postsDate) return;
 
-    const key = `${session}_${dateStr}`;
+    const key = `${session}_${postsDate}`;
     const existingTimer = writeTimersRef.current.get(key);
     if (existingTimer) {
       clearTimeout(existingTimer);
     }
     const timer = setTimeout(() => {
-      savePttReadState(uid, session, dateStr, index);
+      savePttReadState(uid, session, postsDate, index);
       writeTimersRef.current.delete(key);
     }, SETTINGS_DEBOUNCE_MS);
     writeTimersRef.current.set(key, timer);
-  }, [uid, session, dateStr]);
+  }, [uid, session, postsDate]);
 
   const persistSize = useCallback((width: number, height: number) => {
     if (!uid) return;
@@ -249,7 +268,7 @@ export default function PttChatWidget() {
     container.querySelectorAll<HTMLElement>('[data-push-index]').forEach((item) => {
       observer.observe(item);
     });
-  }, [isOpen, posts.length, startIndex]);
+  }, [isOpen, posts.length, startIndex, persistReadIndex]);
 
   // 捲到頂自動往前多渲染一批舊訊息，捲到底自動往後多渲染一批（範圍尚未到最新時）
   const handleListScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {

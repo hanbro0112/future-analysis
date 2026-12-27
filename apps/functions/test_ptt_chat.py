@@ -348,6 +348,41 @@ def test_run_ignores_stale_thread_from_previous_day(monkeypatch):
     assert thread_write["data"]["last_fingerprint"] is None
 
 
+@pytest.mark.parametrize(
+    ("now", "session"),
+    [(datetime(2026, 8, 6, 10, 30), "intraday"), (datetime(2026, 8, 6, 15, 0), "afterhours")],
+)
+def test_run_falls_back_to_previous_article_of_same_session(monkeypatch, now: datetime, session: str):
+    """當天文章找不到時，沿用同盤別上一篇的游標與分片，推文寫回它原本日期的文件"""
+    previous_url = "https://www.ptt.cc/bbs/Stock/M.PREV.A.111.html"
+    writer = FakeFirestoreWriter(
+        FakeDocSnapshot(
+            exists=True,
+            data={"date": "20260805", "article_url": previous_url, "poll_url": "/poll/x", "part": 2},
+        )
+    )
+    crawler = PttChatCrawler(writer)
+    monkeypatch.setattr(ptt_chat.requests, "get", lambda *a, **k: FakeResponse("<html></html>"))
+    push = {"push_tag": "推", "userid": "a", "content": "hi", "time": "08/06 10:30"}
+    polled_urls: list[str] = []
+
+    def fake_poll(poll_url: str) -> dict:
+        polled_urls.append(poll_url)
+        return {"pushes": [push], "poll_url": "/poll/next"}
+
+    monkeypatch.setattr(crawler, "poll_new_pushes", fake_poll)
+
+    crawler.run(now=now)
+
+    assert polled_urls == ["/poll/x"]
+    posts_write, thread_write = writer.write_calls
+    assert posts_write["document_id"] == f"20260805_{session}_p2"
+    assert thread_write["document_id"] == session
+    assert thread_write["data"]["date"] == "20260805"
+    assert thread_write["data"]["poll_url"] == "/poll/next"
+    assert "article_url" not in thread_write["data"]
+
+
 def test_run_writes_new_pushes_when_article_already_resolved(monkeypatch):
     article_url = "https://www.ptt.cc/bbs/Stock/M.1785976206.A.458.html"
     writer = FakeFirestoreWriter(

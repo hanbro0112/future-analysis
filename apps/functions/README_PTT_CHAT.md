@@ -27,6 +27,7 @@ apps/functions/
 
 web/app/
 ├── lib/pttSession.ts            # 盤中/盤後與日期判斷（前端版本，邏輯與 ptt_chat.py 一致）
+├── lib/pttLatestPosts.ts        # 當天沒資料時退回同盤別上一篇的訂閱邏輯
 ├── lib/firestoreApi.ts          # subscribeToPttPosts / getPttReadState / savePttReadState / getPttWindowSize / savePttWindowSize
 ├── components/PttChatWidget.tsx # 右下角彈窗元件
 └── types/pttChat.ts             # PttSession / PttPush 型別定義
@@ -54,8 +55,8 @@ users/{uid}/setting/pttReadState
 - `session`：`intraday`（盤中閒聊）| `afterhours`（盤後閒聊）
 - `date`：`YYYYMMDD`
 - `pttThreads` **只維護 intraday/afterhours 兩份文件**，不依日期累積，隔天會直接覆蓋掉
-  前一天的內容；文件內用 `date` 欄位記錄目前內容屬於哪一天，讀取時若 `date` 跟查詢的日期
-  不同，代表是前一天殘留的舊資料，視為不存在（`article_url` 當作沒鎖定）
+  前一天的內容；文件內用 `date` 欄位記錄目前鎖定的文章屬於哪一天，`date` 跟當天不同時會先找
+  當天的文章，找不到才沿用這一篇
 - `users/{uid}/setting/pttReadState` 是**單一文件**，盤中/盤後的已讀位置各自存在
   `intraday`/`afterhours` 巢狀欄位（同樣用內部的 `date` 判斷是否為前一天舊資料，不同則視為未讀），
   視窗大小（`width`/`height`）也存在同一份文件；寫入時用 dot-notation（例如
@@ -73,9 +74,12 @@ users/{uid}/setting/pttReadState
 ## 爬蟲流程（每分鐘執行一次）
 
 1. 讀 `pttThreads/{session}`，若文件的 `date` 等於今天且有 `article_url` 就跳到步驟 3
-2. 沒有（或 `date` 是前一天殘留的舊資料）就去板面 index (`bbs/Stock/index.html`) 找當天對應文章：
-   從最新頁開始找，找不到就往前翻頁（較舊），最多翻到 4 頁（最新頁 + 3 頁），還是找不到就結束本次；
+2. 沒有（或 `date` 是舊的）就去板面 index (`bbs/Stock/index.html`) 找當天對應文章：
+   從最新頁開始找，找不到就往前翻頁（較舊），最多翻到 4 頁（最新頁 + 3 頁）；
    找到後連同 `date` 一起覆蓋寫入 `pttThreads/{session}`，`last_fingerprint` 歸零
+   - 還是找不到（國定假日、晚發文）就沿用**同盤別**上一篇的文章、游標與分片，推文寫回它原本日期的 `pttPosts`；
+     連上一篇都沒有才結束本次。前端同樣在當天沒資料時往前找同盤別最近一篇（最多 5 天，受 `firestore.rules` 限制），
+     當天有推文後自動切換
 3. 有 `pttThreads.poll_url` 就**只打一次 poll**（不抓文章頁、不經過 longpoll、不等待）：
    回傳游標之後的新推文與下一個 `poll_url`，沒有新推文就直接結束，等下一分鐘再觸發
 4. 沒有 `poll_url` 或 poll 失效（`success: false`、請求失敗）時，改抓文章頁重建游標：
