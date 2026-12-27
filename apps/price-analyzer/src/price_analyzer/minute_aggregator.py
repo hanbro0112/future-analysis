@@ -25,6 +25,7 @@ from typing import Callable, Deque, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from .strategy import TickData
+from .volume_profile import VolumeProfile
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
@@ -183,6 +184,9 @@ class MinuteAggregator:
         # tick 由多條 Pub/Sub 回調執行緒送進來，定時器執行緒又會讀寫同一份狀態，所以整個聚合器共用一把鎖
         self._lock = threading.RLock()
 
+        # 分價量（自帶鎖；遲到、找不到分鐘 bar 的 tick 一樣是成交，照常累加）
+        self.volume_profile = VolumeProfile()
+
         # 本時段所有分鐘狀態（含已寫出的），key: (code, minute_timestamp)；時段結束隨聚合器一起釋放
         self.minute_states: Dict[tuple, _MinuteState] = {}
 
@@ -224,6 +228,7 @@ class MinuteAggregator:
         # 取得分鐘時間戳（對齊到分鐘）
         minute_timestamp = tick.datetime.replace(second=0, microsecond=0)
         key = (tick.code, minute_timestamp)
+        self._add_to_profile(tick, minute_timestamp)
 
         completed_bar = None
         if self.last_minute is None or minute_timestamp > self.last_minute:
@@ -248,6 +253,12 @@ class MinuteAggregator:
 
         self._apply_tick(state, tick)
         return completed_bar
+
+    def _add_to_profile(self, tick: TickData, minute_timestamp: datetime) -> None:
+        """依 tick 所屬交易日與盤別累加分價量"""
+        market_type = self._get_market_type(minute_timestamp)
+        date = self._bar_date(minute_timestamp, market_type).strftime('%Y-%m-%d')
+        self.volume_profile.add((tick.code[:3], date, market_type), tick.close, tick.volume, tick.tick_type)
 
     def _create_state(self, tick: TickData, minute_timestamp: datetime) -> _MinuteState:
         """建立新的分鐘狀態（尚未套用這筆 tick）"""

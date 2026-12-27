@@ -6,6 +6,7 @@
  */
 import type { AnalysisResult, MinuteBar } from '../types/minuteData';
 import { mergeMinuteBars } from './firestoreApi';
+import { parseVolumeProfile, type VolumeProfile } from './volumeProfile';
 
 /** 訊息內單一分鐘 K 棒（與 Firestore 小時文件的 `bars.{HHMM}` 同欄位） */
 export interface RealtimeBarPayload {
@@ -39,6 +40,8 @@ export interface RealtimeBarMessage {
   prev: RealtimeBarPayload | null;
   /** 最新多空分析 */
   analysis: AnalysisResult | null;
+  /** 最近有成交價位的累計量（目前分鐘所屬盤別） */
+  profile: VolumeProfile;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -70,6 +73,7 @@ export function parseRealtimeBarMessage(raw: unknown): RealtimeBarMessage | null
     current,
     prev: prevBar,
     analysis: isRecord(raw.analysis) ? (raw.analysis as unknown as AnalysisResult) : null,
+    profile: parseVolumeProfile(raw.profile),
   };
 }
 

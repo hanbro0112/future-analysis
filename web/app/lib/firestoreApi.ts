@@ -8,6 +8,7 @@ import { db } from './firebase';
 import { getLastTradingDay } from './tradingCalendar';
 import { getDaySessionDateKey, getNightSessionDateKey, toCompactDateKey } from './marketSession';
 import type { MinuteBar } from '../types/minuteData';
+import { parseVolumeProfile, type VolumeProfile } from './volumeProfile';
 import type { PttPush, PttSession } from '../types/pttChat';
 
 // 交易日判斷（含國定假日）集中在 tradingCalendar，這裡轉出以維持既有匯入路徑
@@ -224,6 +225,26 @@ export async function getTodayMinuteData(symbol: string): Promise<MinuteBar[]> {
 
   // 日盤在前，夜盤在後
   return [...dayData, ...nightData];
+}
+
+/**
+ * 取得指定交易日、盤別的分價量（日盤 VPD、夜盤 VPN，只讀 1 份文件）
+ * @param date 日期 (格式: YYYYMMDD)
+ * @returns 分價量；沒有文件或讀取失敗時回傳空物件
+ */
+export async function getVolumeProfile(
+  symbol: string,
+  date: string,
+  marketType: MarketType
+): Promise<VolumeProfile> {
+  const docId = marketType === 'regular' ? 'VPD' : 'VPN';
+  try {
+    const docSnap = await getDoc(doc(db, `market/${symbol}/${date}/${docId}`));
+    return docSnap.exists() ? parseVolumeProfile(docSnap.data()?.prices) : {};
+  } catch (error) {
+    console.error(`❌ 讀取分價量失敗 (${date}/${docId}):`, error);
+    return {};
+  }
 }
 
 /**

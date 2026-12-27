@@ -16,7 +16,8 @@
       "volume": 12,                     # 上一秒到這一秒之間的成交量
       "current": {...K 棒...},          # 目前這一分鐘（每秒更新）
       "prev": {...K 棒...} | null,      # 上一分鐘（帶著遲到 tick 的修正）
-      "analysis": {...} | null          # 最新多空分析
+      "analysis": {...} | null,         # 最新多空分析
+      "profile": {"23450": [8, 5, 3]}   # 最近有成交價位的累計量 [總量, 外盤, 內盤]
     }
 """
 import time
@@ -83,6 +84,9 @@ class RealtimePublisher:
             "current": bar_to_payload(snapshot.current),
             "prev": bar_to_payload(snapshot.prev) if snapshot.prev is not None else None,
             "analysis": analysis_payload,
+            "profile": self._aggregator.volume_profile.recent(
+                (snapshot.code[:3], snapshot.current.date, snapshot.current.market_type)
+            ),
         }
 
     def _next_ts_ms(self) -> int:

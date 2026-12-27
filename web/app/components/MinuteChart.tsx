@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useMemo, useId, memo } from 'react'
-import { ComposedChart, Line, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceDot } from 'recharts'
+import { ComposedChart, Line, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceDot, Customized } from 'recharts'
 import type { MinuteChartPoint } from '../types/minuteData'
 import { computePriceAxis, getAxisPrices }from '../lib/priceAxis'
 import {
@@ -13,6 +13,8 @@ import {
   normalizeTime,
   type MinuteChartRow,
 } from '../lib/minuteChartData'
+import { BUCKET_PCT, bucketVolumeProfile, type VolumeProfile } from '../lib/volumeProfile'
+import VolumeProfileLayer, { VOLUME_PROFILE_WIDTH } from './VolumeProfileLayer'
 
 interface MinuteChartProps {
   data: MinuteChartPoint[] // 當前市場類型的資料
@@ -20,6 +22,7 @@ interface MinuteChartProps {
   marketType?: 'regular' | 'after_hours' // 市場類型：日盤或夜盤
   isLoading?: boolean // 是否載入中
   referencePrice?: number // 基準價格（用於漲跌幅計算，Y軸中心）
+  volumeProfile?: VolumeProfile // 當前盤別的分價量
 }
 
 /** 圖例項目 */
@@ -104,11 +107,13 @@ const CustomTooltip = ({ active, payload }: CustomTooltipProps) => {
  *
  * 每秒收到即時 K 棒時只有最後一根分鐘線的數值會變（資料點數量不變）。
  */
-const MinuteChart = ({ data, title = '分鐘級走勢', marketType = 'regular', isLoading = false, referencePrice }: MinuteChartProps) => {
+const MinuteChart = ({ data, title = '分鐘級走勢', marketType = 'regular', isLoading = false, referencePrice, volumeProfile }: MinuteChartProps) => {
   // 控制是否顯示高低價線（預設關閉）
   const [showHighLow, setShowHighLow] = useState(false);
   // 控制是否顯示加權指數線（預設開啟）
   const [showTaiex, setShowTaiex] = useState(true);
+  // 分價量級距（基準價的百分比）
+  const [bucketPct, setBucketPct] = useState<number>(BUCKET_PCT.default);
   // 漸層 id 需唯一；useId 產生的冒號在 url(#...) 中不合法，先移除
   const gradientId = `avgGradient${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
 
@@ -153,6 +158,12 @@ const MinuteChart = ({ data, title = '分鐘級走勢', marketType = 'regular', 
 
   // 計算 Y 軸範圍和刻度：有基準價時以基準價為中心（尚無分鐘資料也一樣）
   const priceAxis = computePriceAxis(prices, referencePrice);
+
+  // 分價量依級距分組；沒有基準價時無法決定級距，不顯示
+  const buckets = useMemo(
+    () => bucketVolumeProfile(volumeProfile ?? {}, referencePrice ?? 0, bucketPct),
+    [volumeProfile, referencePrice, bucketPct]
+  );
 
   // 計算成交量最大值
   const maxVolume = hasData ? Math.max(...normalizedData.map(d => d.volume)) : 1000;
@@ -207,8 +218,26 @@ const MinuteChart = ({ data, title = '分鐘級走勢', marketType = 'regular', 
         </div>
       </div>
       
+      {!isLoading && !!referencePrice && (
+        <label className="flex items-center justify-end gap-2 mb-2 text-xs text-gray-600 dark:text-gray-400">
+          <span>分價量級距</span>
+          <input
+            type="range"
+            min={BUCKET_PCT.min}
+            max={BUCKET_PCT.max}
+            step={BUCKET_PCT.step}
+            value={bucketPct}
+            onChange={(e) => setBucketPct(Number(e.target.value))}
+            className="w-32 cursor-pointer accent-blue-600"
+          />
+          <span className="w-24 tabular-nums">
+            {bucketPct.toFixed(2)}%（{Math.round((referencePrice * bucketPct) / 100)} 點）
+          </span>
+        </label>
+      )}
+
       <ResponsiveContainer width="100%" height={400}>
-        <ComposedChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 30 }}>
+        <ComposedChart data={chartData} margin={{ top: 10, right: VOLUME_PROFILE_WIDTH, left: 0, bottom: 30 }}>
           <defs>
             <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="0">
               {gradientStops.map((stop, index) => (
@@ -368,6 +397,9 @@ const MinuteChart = ({ data, title = '分鐘級走勢', marketType = 'regular', 
             />
           )}
           
+          {/* 右側分價量 */}
+          <Customized component={<VolumeProfileLayer buckets={buckets} />} />
+
           {/* 標記最高價位置 */}
           {highestPoint && referencePrice && (
             <ReferenceDot

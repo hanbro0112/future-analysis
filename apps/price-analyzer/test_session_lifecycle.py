@@ -52,6 +52,9 @@ class FakeFirestoreWriter:
     ) -> None:
         self.documents.append((collection, document_id))
 
+    def get_document(self, collection: str, document_id: str) -> dict | None:
+        return None
+
     def close(self) -> None:
         self.closed = True
 
@@ -150,6 +153,7 @@ def test_session_flushes_pending_minute_and_releases_everything_when_window_clos
     assert not thread.is_alive()
     assert outcome["error"] is None
     assert ("market/MXF/20260727", "D01") in writer.documents  # 未滿一分鐘的資料在收尾時被寫進小時文件
+    assert ("market/MXF/20260727", "VPD") in writer.documents  # 分價量在收尾時寫出
     assert subscriber.closed.is_set()
     assert writer.closed is True
     assert all(publisher.closed for publisher in FakePublisher.instances)

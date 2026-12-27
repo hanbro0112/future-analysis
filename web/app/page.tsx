@@ -27,6 +27,7 @@ import {
   getTodayMinuteData,
   getDaySessionClosePrice,
   getTodayDailyReport,
+  getVolumeProfile,
   type DailyReport
 } from './lib/firestoreApi';
 import {
@@ -35,10 +36,12 @@ import {
   getNightSessionDateKey,
   getReferencePriceDates,
   getSessionSyncKey,
+  toCompactDateKey,
   type MarketType,
   type ReferencePriceDates
 } from './lib/marketSession';
 import { applyRealtimeBars } from './lib/realtimeBars';
+import { mergeVolumeProfile, profileKey, type VolumeProfile } from './lib/volumeProfile';
 import { generateQuoteFromMinuteData, toChartPoints } from './lib/dashboardData';
 import type { MinuteBar } from './types/minuteData';
 
@@ -114,6 +117,9 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
   const [dailyReport, setDailyReport] = useState<DailyReport | null>(null); // 每日分析報告
   const [isDailyReportLoading, setIsDailyReportLoading] = useState(true); // 每日分析載入狀態
 
+  // 分價量，key 為「交易日|盤別」
+  const [volumeProfiles, setVolumeProfiles] = useState<Record<string, VolumeProfile>>({});
+
   // 目前已載入資料對應的盤別／交易日同步鍵，與最新的不同時代表換日或換盤，需重新讀取
   const loadedSyncKeyRef = useRef<string | null>(null);
   const isSyncingRef = useRef(false);
@@ -151,6 +157,15 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
   const realtimePrice = useMemo(() => Object.values(realtimePrices)[0] || null, [realtimePrices]);
   const latestRealtimeBar = useMemo(() => Object.values(realtimeBars)[0] ?? null, [realtimeBars]);
 
+  // 累計量只會增加，Firestore 與 WebSocket 的資料一律合併
+  const mergeProfile = useCallback((key: string, incoming: VolumeProfile): void => {
+    setVolumeProfiles((prev) => {
+      const current = prev[key] ?? {};
+      const merged = mergeVolumeProfile(current, incoming);
+      return merged === current ? prev : { ...prev, [key]: merged };
+    });
+  }, []);
+
   /**
    * 從 Firestore 讀取今天的分鐘資料與參考價並套用到畫面
    * 讀取失敗（或讀到空資料）時，若仍是同一個盤面就保留畫面上由 WebSocket 累積的資料
@@ -161,10 +176,16 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
     const isSameSession = loadedSyncKeyRef.current === syncKey;
 
     try {
-      const [data, referencePrices] = await Promise.all([
+      const dayDate = getDaySessionDateKey();
+      const nightDate = getNightSessionDateKey();
+      const [data, referencePrices, dayProfile, nightProfile] = await Promise.all([
         getTodayMinuteData('MXF'), // 台指期商品代碼
-        fetchReferencePrices(referenceDates)
+        fetchReferencePrices(referenceDates),
+        getVolumeProfile('MXF', toCompactDateKey(dayDate), 'regular'),
+        getVolumeProfile('MXF', toCompactDateKey(nightDate), 'after_hours')
       ]);
+      mergeProfile(profileKey(dayDate, 'regular'), dayProfile);
+      mergeProfile(profileKey(nightDate, 'after_hours'), nightProfile);
       loadedSyncKeyRef.current = syncKey;
 
       setAllMinuteData((prev) => (data.length === 0 && isSameSession ? prev : data));
@@ -184,7 +205,7 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
     } catch (error) {
       console.error('❌ 載入分鐘資料失敗:', error);
     }
-  }, []);
+  }, [mergeProfile]);
 
   // 同一時間只跑一個讀取；執行中又被要求時，結束後再補跑一次，不會漏掉
   const syncFromFirestore = useCallback(async (): Promise<void> => {
@@ -234,6 +255,13 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
     setAllMinuteData((prev) => applyRealtimeBars(prev, latestRealtimeBar));
   }, [latestRealtimeBar, isLoading]);
 
+  // 即時分價量：併入目前分鐘所屬的交易日與盤別
+  useEffect(() => {
+    if (!latestRealtimeBar) return;
+    const { date, market_type } = latestRealtimeBar.current;
+    mergeProfile(profileKey(date, market_type), latestRealtimeBar.profile);
+  }, [latestRealtimeBar, mergeProfile]);
+
   // 讀取每日分析報告（僅首次載入，之後由使用者點擊更新圖示手動觸發）
   const loadDailyReport = useCallback(async () => {
     try {
@@ -267,6 +295,8 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
     () => generateQuoteFromMinuteData(minuteData, currentReferencePrice),
     [minuteData, currentReferencePrice]
   );
+  const sessionDate = marketType === 'regular' ? getDaySessionDateKey() : getNightSessionDateKey();
+  const volumeProfile = volumeProfiles[profileKey(sessionDate, marketType)];
   const latestBar = minuteData[minuteData.length - 1];
   const latestAnalysis = latestBar?.analysis ?? null;
   // 目前顯示的盤別是否就是當前時段（即時報價只對當前時段有意義）
@@ -362,6 +392,7 @@ function Dashboard({ onSignOut }: { onSignOut: () => Promise<void> }) {
                   marketType={marketType}
                   isLoading={isLoading}
                   referencePrice={currentReferencePrice}
+                  volumeProfile={volumeProfile}
                 />
               </div>
             </div>

@@ -181,3 +181,10 @@ describe('applyRealtimeBars', () => {
     expect(existing).toHaveLength(1);
   });
 });
+
+describe('parseRealtimeBarMessage 分價量', () => {
+  it('解析 profile，缺少時為空物件', () => {
+    expect(parseRealtimeBarMessage(rawMessage({ profile: { '100': [2, 1, 1] } }))?.profile).toEqual({ '100': [2, 1, 1] });
+    expect(parseRealtimeBarMessage(rawMessage())?.profile).toEqual({});
+  });
+});

@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 from contextlib import ExitStack
+from collections.abc import Callable
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # 添加 apps 目錄到 Python 路徑
 
@@ -22,6 +23,7 @@ from .strategy import LongShortAnalyzer, TickData
 from .hourly_docs import build_hour_doc_update, hour_doc_id
 from .minute_aggregator import MinuteAggregator, MinuteBar, now_taipei
 from .realtime import RealtimePublisher
+from .volume_profile import Loader, Saver, sync_volume_profile
 
 # 開盤前 5 分鐘就緒；收盤後多留 3 分鐘，讓最後一批 tick 消化完、分鐘與秒級資料都 flush 寫入
 ACTIVE_WINDOW = ActiveWindow(warmup=timedelta(minutes=5), grace=timedelta(minutes=3))
@@ -106,6 +108,7 @@ def schedule_auto_flush(
     timer_lock: threading.Lock,
     timer_ref: dict,
     realtime_publisher: RealtimePublisher | None = None,
+    sync_profile: Callable[[], None] | None = None,
 ) -> None:
     """
     每秒執行一次的背景定時器。
@@ -126,12 +129,19 @@ def schedule_auto_flush(
         except Exception as e:
             print(f"⚠️  發布即時資料時發生錯誤: {type(e).__name__}: {e}")
 
+    # 分價量的讀回與寫入放在發布之後，讀取較慢時不延後這一秒的推送
+    if sync_profile is not None:
+        try:
+            sync_profile()
+        except Exception as e:
+            print(f"⚠️  同步分價量時發生錯誤: {type(e).__name__}: {e}")
+
     # 重新排程下一次檢查
     with timer_lock:
         if timer_ref.get('timer') is not None:  # 確認沒有被取消
             timer = threading.Timer(
                 _seconds_until_next_tick(),
-                lambda: schedule_auto_flush(aggregator, timer_lock, timer_ref, realtime_publisher),
+                lambda: schedule_auto_flush(aggregator, timer_lock, timer_ref, realtime_publisher, sync_profile),
             )
             timer.daemon = True
             timer.start()
@@ -232,10 +242,11 @@ def stop_flush_timer(timer_lock: threading.Lock, timer_ref: dict) -> None:
             timer.join(timeout=5)
 
 
-def flush_remaining(aggregator: MinuteAggregator) -> None:
-    """時段結束時完成所有未完成的分鐘資料"""
+def flush_remaining(aggregator: MinuteAggregator, load: Loader, save: Saver) -> None:
+    """時段結束時完成所有未完成的分鐘資料與分價量"""
     print("📦 正在完成剩餘的分鐘資料...")
     aggregator.flush_all()
+    sync_volume_profile(aggregator.volume_profile, load, save, force=True)
 
 
 def run_analyzer_session(should_continue: ShouldContinue) -> None:
@@ -269,7 +280,16 @@ def run_analyzer_session(should_continue: ShouldContinue) -> None:
             on_minute_complete=lambda bar: on_minute_complete(bar, firestore_writer, analyzer),
             on_minute_update=lambda bar: on_minute_update(bar, firestore_writer),
         )
-        cleanup.callback(flush_remaining, aggregator)
+
+        def save_profile(collection: str, doc_id: str, data: dict) -> None:
+            firestore_writer.write_document(
+                collection=collection, data=data, document_id=doc_id, set_created_at=False
+            )
+
+        def sync_profile() -> None:
+            sync_volume_profile(aggregator.volume_profile, sync_writer.get_document, save_profile)
+
+        cleanup.callback(flush_remaining, aggregator, sync_writer.get_document, save_profile)
 
         # 即時 K 線每秒發布到 price-realtime（非同步發布，不會卡住定時器）
         realtime_topic_id = config['pubsub_topic_id_realtime']
@@ -283,7 +303,7 @@ def run_analyzer_session(should_continue: ShouldContinue) -> None:
         with timer_lock:
             flush_timer_ref['timer'] = threading.Timer(
                 _seconds_until_next_tick(),
-                lambda: schedule_auto_flush(aggregator, timer_lock, flush_timer_ref, realtime_publisher)
+                lambda: schedule_auto_flush(aggregator, timer_lock, flush_timer_ref, realtime_publisher, sync_profile)
             )
             flush_timer_ref['timer'].daemon = True
             flush_timer_ref['timer'].start()

@@ -127,6 +127,22 @@ class FirestoreWriter:
             print(f"❌ 寫入 Firestore 失敗: {e}")
             raise
     
+    def get_document(self, collection: str, document_id: str) -> Optional[Dict[str, Any]]:
+        """
+        讀取單一文件（含重試機制）
+
+        Returns:
+            文件內容；文件不存在時回傳 None
+        """
+        def _get():
+            return self.db.collection(collection).document(document_id).get().to_dict()
+
+        try:
+            return self._retry_operation(_get, f"讀取文件 {collection}/{document_id}")
+        except Exception as e:
+            print(f"❌ 讀取 Firestore 失敗: {e}")
+            raise
+
     def batch_write(
         self,
         collection: str,
